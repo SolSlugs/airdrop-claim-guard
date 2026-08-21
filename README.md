@@ -31,3 +31,5 @@ cargo build-sbf --workspace
 ```
 
 The helper deploys by explicit program keypair, prints ProgramData metadata, and refuses any cluster other than devnet. Mainnet deployment is intentionally not part of this proof of concept.
+
+The current reviewed devnet addresses, deployment slots, artifact hashes, and transaction signatures are recorded in `deployments/devnet.json`. Any guard or mock upgrade changes its ProgramData slot and must update that manifest before API pins are changed.

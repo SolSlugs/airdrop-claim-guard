@@ -12,7 +12,7 @@ if [[ "$observed_genesis" != "$mainnet_genesis" ]]; then
   exit 1
 fi
 
-guard_keypair="target/deploy/airdrop_claim_guard-keypair.json"
+guard_keypair="${AIRDROP_GUARD_PROGRAM_KEYPAIR:-target/deploy/airdrop_claim_guard-keypair.json}"
 guard_so="target/deploy/airdrop_claim_guard.so"
 for artifact in "$guard_keypair" "$guard_so"; do
   if [[ ! -f "$artifact" ]]; then

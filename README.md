@@ -2,7 +2,7 @@
 
 Standalone Solana-first claim wrapper used by Sol-Incinerator's airdrop API. The guard is intentionally fail-closed and does not discover campaigns on chain.
 
-The deployed runtime uses Pinocchio zero-copy account views, a bounded no-allocator CPI path, and direct SPL Token instruction encoding. The v1 wire format and custom error codes remain stable across the SDK-to-Pinocchio implementation change.
+The deployed runtime uses Pinocchio zero-copy account views, a bounded no-allocator CPI path, and direct SPL Token instruction encoding. The compact v2 wire format derives transaction-bound program, ProgramData, campaign, and mint addresses from the signed account list while retaining the deployment-slot, upgrade-authority, campaign-invariant, token-account, and fee checks. This removes 136 redundant instruction bytes without weakening the fail-closed state pins.
 
 Before invoking an allowlisted claim program it verifies:
 

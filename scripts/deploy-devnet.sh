@@ -19,7 +19,7 @@ fi
 cargo test --workspace
 cargo build-sbf --workspace
 
-guard_keypair="target/deploy/airdrop_claim_guard-keypair.json"
+guard_keypair="${AIRDROP_GUARD_PROGRAM_KEYPAIR:-target/deploy/airdrop_claim_guard-keypair.json}"
 mock_keypair="target/deploy/mock_airdrop-keypair.json"
 guard_so="target/deploy/airdrop_claim_guard.so"
 mock_so="target/deploy/mock_airdrop.so"

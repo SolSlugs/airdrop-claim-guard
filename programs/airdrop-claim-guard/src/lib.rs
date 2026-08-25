@@ -15,20 +15,20 @@ security_txt! {
     policy: "https://sol-incinerator.com/security",
     preferred_languages: "en",
     expiry: "2027-08-20",
-    version: "0.1.0"
+    version: "0.2.0"
 }
 
 pub const ID: pinocchio::Address = pinocchio::Address::new_from_array([
-    58, 148, 67, 108, 77, 58, 157, 241, 36, 79, 111, 142, 152, 72, 203, 252, 70, 105, 41, 19, 68,
-    91, 107, 230, 72, 91, 127, 208, 218, 83, 169, 25,
+    158, 229, 175, 12, 189, 40, 130, 224, 20, 60, 195, 130, 11, 70, 121, 107, 248, 133, 31, 252,
+    186, 210, 236, 197, 12, 1, 149, 129, 230, 235, 1, 48,
 ]);
 
 pub const PROTOCOL_FEE_BPS: u16 = 0;
 pub const DEFAULT_PARTNER_FEE_BPS: u16 = 10;
 pub const MAX_PARTNER_FEE_BPS: u16 = 2_500;
 pub const BPS_DENOMINATOR: u128 = 10_000;
-pub const INSTRUCTION_VERSION: u8 = 1;
-pub const HEADER_LEN: usize = 219;
+pub const INSTRUCTION_VERSION: u8 = 2;
+pub const HEADER_LEN: usize = 83;
 pub const MAX_CLAIM_DATA_LEN: usize = 2_048;
 pub const MAX_INVARIANT_LEN: usize = 1_024;
 pub const MAX_GUARD_CPI_ACCOUNTS: usize = 32;
@@ -57,11 +57,7 @@ pub enum GuardError {
 pub struct GuardInstruction<'a> {
     pub partner_fee_bps: u16,
     pub expected_deployed_slot: u64,
-    pub expected_target_program: &'a [u8; 32],
-    pub expected_programdata: &'a [u8; 32],
     pub expected_upgrade_authority: &'a [u8; 32],
-    pub expected_campaign: &'a [u8; 32],
-    pub expected_mint: &'a [u8; 32],
     pub invariant_offset: u32,
     pub invariant_len: u32,
     pub expected_invariant_sha256: &'a [u8; 32],
@@ -75,33 +71,22 @@ pub fn decode_instruction(data: &[u8]) -> Result<GuardInstruction<'_>, GuardErro
 
     let partner_fee_bps = read_u16(data, 1)?;
     let expected_deployed_slot = read_u64(data, 3)?;
-    let expected_target_program = read_array(data, 11)?;
-    let expected_programdata = read_array(data, 43)?;
-    let expected_upgrade_authority = read_array(data, 75)?;
-    let expected_campaign = read_array(data, 107)?;
-    let expected_mint = read_array(data, 139)?;
-    let invariant_offset = read_u32(data, 171)?;
-    let invariant_len = read_u32(data, 175)?;
+    let expected_upgrade_authority = read_array(data, 11)?;
+    let invariant_offset = read_u32(data, 43)?;
+    let invariant_len = read_u32(data, 47)?;
     if invariant_len as usize > MAX_INVARIANT_LEN {
         return Err(GuardError::InvalidInstruction);
     }
-    let expected_invariant_sha256 = read_array(data, 179)?;
-    let claim_len = read_u32(data, 211)? as usize;
-    if data[215..219] != [0, 0, 0, 0]
-        || claim_len > MAX_CLAIM_DATA_LEN
-        || data.len() != HEADER_LEN + claim_len
-    {
+    let expected_invariant_sha256 = read_array(data, 51)?;
+    let claim_len = data.len() - HEADER_LEN;
+    if claim_len > MAX_CLAIM_DATA_LEN {
         return Err(GuardError::InvalidInstruction);
     }
 
     Ok(GuardInstruction {
         partner_fee_bps,
         expected_deployed_slot,
-        expected_target_program,
-        expected_programdata,
         expected_upgrade_authority,
-        expected_campaign,
-        expected_mint,
         invariant_offset,
         invariant_len,
         expected_invariant_sha256,
@@ -224,14 +209,10 @@ mod tests {
         data.push(INSTRUCTION_VERSION);
         data.extend_from_slice(&partner_fee_bps.to_le_bytes());
         data.extend_from_slice(&123u64.to_le_bytes());
-        for byte in 1..=5 {
-            data.extend_from_slice(&[byte; 32]);
-        }
+        data.extend_from_slice(&[3; 32]);
         data.extend_from_slice(&8u32.to_le_bytes());
         data.extend_from_slice(&32u32.to_le_bytes());
         data.extend_from_slice(&[7u8; 32]);
-        data.extend_from_slice(&(claim.len() as u32).to_le_bytes());
-        data.extend_from_slice(&[0u8; 4]);
         data.extend_from_slice(claim);
         data
     }
@@ -242,11 +223,7 @@ mod tests {
         let decoded = decode_instruction(&data).unwrap();
         assert_eq!(decoded.partner_fee_bps, 10);
         assert_eq!(decoded.expected_deployed_slot, 123);
-        assert_eq!(decoded.expected_target_program, &[1; 32]);
-        assert_eq!(decoded.expected_programdata, &[2; 32]);
         assert_eq!(decoded.expected_upgrade_authority, &[3; 32]);
-        assert_eq!(decoded.expected_campaign, &[4; 32]);
-        assert_eq!(decoded.expected_mint, &[5; 32]);
         assert_eq!(decoded.invariant_offset, 8);
         assert_eq!(decoded.invariant_len, 32);
         assert_eq!(decoded.claim_data, &[1, 2, 3]);
@@ -265,22 +242,21 @@ mod tests {
 
     #[test]
     fn rejects_malformed_or_oversized_instruction_payloads() {
-        let mut reserved = instruction_data(0, &[1, 2, 3]);
-        reserved[215] = 1;
+        let mut wrong_version = instruction_data(0, &[1, 2, 3]);
+        wrong_version[0] = 1;
         assert_eq!(
-            decode_instruction(&reserved),
+            decode_instruction(&wrong_version),
             Err(GuardError::InvalidInstruction)
         );
 
-        let mut wrong_length = instruction_data(0, &[1, 2, 3]);
-        wrong_length.pop();
+        let too_short = vec![0; HEADER_LEN - 1];
         assert_eq!(
-            decode_instruction(&wrong_length),
+            decode_instruction(&too_short),
             Err(GuardError::InvalidInstruction)
         );
 
         let mut oversized_invariant = instruction_data(0, &[]);
-        oversized_invariant[175..179]
+        oversized_invariant[47..51]
             .copy_from_slice(&((MAX_INVARIANT_LEN + 1) as u32).to_le_bytes());
         assert_eq!(
             decode_instruction(&oversized_invariant),

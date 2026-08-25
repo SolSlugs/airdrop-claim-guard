@@ -58,29 +58,18 @@ fn process_instruction(
     if !claimant.is_signer() {
         return Err(ProgramError::MissingRequiredSignature);
     }
-    if target_program.address().as_array() != instruction.expected_target_program
-        || !target_program.executable()
-        || !target_program.owned_by(&BPF_LOADER_UPGRADEABLE_ADDRESS)
-    {
+    if !target_program.executable() || !target_program.owned_by(&BPF_LOADER_UPGRADEABLE_ADDRESS) {
         return Err(custom(GuardError::InvalidTargetProgram));
     }
-    if programdata.address().as_array() != instruction.expected_programdata
-        || !programdata.owned_by(&BPF_LOADER_UPGRADEABLE_ADDRESS)
-    {
+    if !programdata.owned_by(&BPF_LOADER_UPGRADEABLE_ADDRESS) {
         return Err(custom(GuardError::InvalidProgramData));
     }
-    verify_program_link(&target_program, instruction.expected_programdata)?;
+    verify_program_link(&target_program, programdata.address().as_array())?;
     verify_programdata(
         &programdata,
         instruction.expected_deployed_slot,
         instruction.expected_upgrade_authority,
     )?;
-    if campaign.address().as_array() != instruction.expected_campaign {
-        return Err(custom(GuardError::InvalidCampaign));
-    }
-    if mint.address().as_array() != instruction.expected_mint {
-        return Err(custom(GuardError::InvalidMint));
-    }
     if token_program.address() != &TOKEN_PROGRAM_ADDRESS {
         return Err(custom(GuardError::InvalidTokenProgram));
     }
@@ -93,11 +82,11 @@ fn process_instruction(
 
     let claimant_before = parse_token_account(
         &claimant_token,
-        instruction.expected_mint,
+        mint.address().as_array(),
         claimant.address().as_array(),
     )?;
     if instruction.partner_fee_bps > 0 {
-        parse_token_account_mint(&partner_token, instruction.expected_mint)?;
+        parse_token_account_mint(&partner_token, mint.address().as_array())?;
     }
 
     invoke_target(
@@ -108,7 +97,7 @@ fn process_instruction(
 
     let claimant_after = parse_token_account(
         &claimant_token,
-        instruction.expected_mint,
+        mint.address().as_array(),
         claimant.address().as_array(),
     )?;
     let claimed = claimant_after

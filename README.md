@@ -37,6 +37,8 @@ Use `./scripts/deploy-devnet.sh guard` when only the guard artifact changed; thi
 
 The current reviewed devnet addresses, deployment slots, artifact hashes, and transaction signatures are recorded in `deployments/devnet.json`. Any guard or mock upgrade changes its ProgramData slot and must update that manifest before API pins are changed.
 
+The immutable mainnet deployment, executable hash, authority-removal transaction, and deployment expense reconciliation are recorded in `deployments/mainnet.json`.
+
 ## Mainnet release gate
 
 Mainnet uses a separate, deliberately irreversible path. `scripts/inspect-mainnet.sh` verifies the RPC genesis, reports whether the program ID already exists, prints the artifact hash, and estimates the two rent-exempt accounts without signing or spending anything.

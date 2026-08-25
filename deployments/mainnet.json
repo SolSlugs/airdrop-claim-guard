@@ -1,0 +1,23 @@
+{
+  "cluster": "mainnet-beta",
+  "deployedAt": "2026-08-25T05:10:22Z",
+  "feePayer": "BnZNCQz3Zqb1o4nrjW3zNGbWdKubSTw7mAU5NGYouJMF",
+  "guard": {
+    "programId": "4wfmjp83D4Ui4H5jpCKz2fgf2jLwx6T6fZyFxycnmu4C",
+    "programData": "7xjDyDsArSu86opWA7rkp7hV9Yi9MhYxPRM5d9QoBLfX",
+    "slot": 441558450,
+    "artifactSha256": "bd6fc13470cf3146893e7b1b529e902eb9fd22e88af3e336e8da5275d9a75bbd",
+    "executableSha256": "bd6fc13470cf3146893e7b1b529e902eb9fd22e88af3e336e8da5275d9a75bbd",
+    "deploymentSignature": "4mJVkP42fmEPV6XAv1yx3opSbcRoKG8b4DjhQSNeimP9HYWpqATH3Dt6FFyhQxNyC6bgU8mnLQg9KLPhomLVrcg6",
+    "finalizationSignature": "4kvBaxYJrbFDV3mAuMD8Fc6PKFs5VLYWA5rNc4zj3fE5h4raJnvKbY8DT6fhYXWgXZuefYUfAcwVVmyFBGUCSLPc",
+    "upgradeAuthority": null,
+    "immutable": true
+  },
+  "expense": {
+    "startingBalanceLamports": 570331994,
+    "endingBalanceLamports": 393558074,
+    "netCostLamports": 176773920,
+    "rentLamports": 176623920,
+    "transactionFeesLamports": 150000
+  }
+}

@@ -4,6 +4,12 @@ set -euo pipefail
 repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_dir"
 
+mode="${1:-all}"
+if [[ "$mode" != "all" && "$mode" != "guard" ]]; then
+  echo "Usage: $0 [all|guard]" >&2
+  exit 1
+fi
+
 cluster_url="${SOLANA_URL:-devnet}"
 if [[ "$cluster_url" != "devnet" && "$cluster_url" != "https://api.devnet.solana.com" ]]; then
   echo "Refusing deployment: SOLANA_URL must be devnet" >&2
@@ -26,7 +32,9 @@ for artifact in "$guard_keypair" "$mock_keypair" "$guard_so" "$mock_so"; do
 done
 
 solana program deploy --url "$cluster_url" --program-id "$guard_keypair" "$guard_so"
-solana program deploy --url "$cluster_url" --program-id "$mock_keypair" "$mock_so"
+if [[ "$mode" == "all" ]]; then
+  solana program deploy --url "$cluster_url" --program-id "$mock_keypair" "$mock_so"
+fi
 
 guard_id="$(solana-keygen pubkey "$guard_keypair")"
 mock_id="$(solana-keygen pubkey "$mock_keypair")"

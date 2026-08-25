@@ -1,19 +1,12 @@
 #![allow(unexpected_cfgs)]
 
-use solana_program::{
-    account_info::{next_account_info, AccountInfo},
-    bpf_loader_upgradeable, declare_id, entrypoint,
-    entrypoint::ProgramResult,
-    hash::hash,
-    instruction::{AccountMeta, Instruction},
-    program::invoke,
-    program_error::ProgramError,
-    pubkey::Pubkey,
-};
+#[cfg(all(not(feature = "no-entrypoint"), target_os = "solana"))]
+mod pinocchio_entrypoint;
+
+#[cfg(not(feature = "no-entrypoint"))]
 use solana_security_txt::security_txt;
 
-entrypoint!(process_instruction);
-
+#[cfg(not(feature = "no-entrypoint"))]
 security_txt! {
     name: "Sol-Incinerator Airdrop Claim Guard",
     description: "Fail-closed CPI wrapper for pinned Solana airdrop claims and optional partner fees.",
@@ -25,7 +18,10 @@ security_txt! {
     version: "0.1.0"
 }
 
-declare_id!("4wfmjp83D4Ui4H5jpCKz2fgf2jLwx6T6fZyFxycnmu4C");
+pub const ID: pinocchio::Address = pinocchio::Address::new_from_array([
+    58, 148, 67, 108, 77, 58, 157, 241, 36, 79, 111, 142, 152, 72, 203, 252, 70, 105, 41, 19, 68,
+    91, 107, 230, 72, 91, 127, 208, 218, 83, 169, 25,
+]);
 
 pub const PROTOCOL_FEE_BPS: u16 = 0;
 pub const DEFAULT_PARTNER_FEE_BPS: u16 = 10;
@@ -35,6 +31,8 @@ pub const INSTRUCTION_VERSION: u8 = 1;
 pub const HEADER_LEN: usize = 219;
 pub const MAX_CLAIM_DATA_LEN: usize = 2_048;
 pub const MAX_INVARIANT_LEN: usize = 1_024;
+pub const MAX_GUARD_CPI_ACCOUNTS: usize = 32;
+pub const FIXED_GUARD_ACCOUNTS: usize = 8;
 
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -55,164 +53,47 @@ pub enum GuardError {
     InvalidTokenProgram = 13,
 }
 
-impl From<GuardError> for ProgramError {
-    fn from(value: GuardError) -> Self {
-        ProgramError::Custom(value as u32)
-    }
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct GuardInstruction {
+pub struct GuardInstruction<'a> {
     pub partner_fee_bps: u16,
     pub expected_deployed_slot: u64,
-    pub expected_target_program: Pubkey,
-    pub expected_programdata: Pubkey,
-    pub expected_upgrade_authority: Pubkey,
-    pub expected_campaign: Pubkey,
-    pub expected_mint: Pubkey,
+    pub expected_target_program: &'a [u8; 32],
+    pub expected_programdata: &'a [u8; 32],
+    pub expected_upgrade_authority: &'a [u8; 32],
+    pub expected_campaign: &'a [u8; 32],
+    pub expected_mint: &'a [u8; 32],
     pub invariant_offset: u32,
     pub invariant_len: u32,
-    pub expected_invariant_sha256: [u8; 32],
-    pub claim_data: Vec<u8>,
+    pub expected_invariant_sha256: &'a [u8; 32],
+    pub claim_data: &'a [u8],
 }
 
-pub fn process_instruction(
-    _program_id: &Pubkey,
-    accounts: &[AccountInfo],
-    data: &[u8],
-) -> ProgramResult {
-    let instruction = decode_instruction(data)?;
-    if instruction.partner_fee_bps > MAX_PARTNER_FEE_BPS {
-        return Err(GuardError::PartnerFeeTooHigh.into());
-    }
-
-    let mut account_iter = accounts.iter();
-    let claimant = next_account_info(&mut account_iter)?;
-    let target_program = next_account_info(&mut account_iter)?;
-    let programdata = next_account_info(&mut account_iter)?;
-    let campaign = next_account_info(&mut account_iter)?;
-    let mint = next_account_info(&mut account_iter)?;
-    let claimant_token = next_account_info(&mut account_iter)?;
-    let partner_token = next_account_info(&mut account_iter)?;
-    let token_program = next_account_info(&mut account_iter)?;
-    let cpi_accounts = account_iter.as_slice();
-
-    if !claimant.is_signer {
-        return Err(ProgramError::MissingRequiredSignature);
-    }
-    if *target_program.key != instruction.expected_target_program
-        || !target_program.executable
-        || target_program.owner != &bpf_loader_upgradeable::id()
-    {
-        return Err(GuardError::InvalidTargetProgram.into());
-    }
-    if *programdata.key != instruction.expected_programdata
-        || programdata.owner != &bpf_loader_upgradeable::id()
-    {
-        return Err(GuardError::InvalidProgramData.into());
-    }
-    verify_program_link(target_program, programdata.key)?;
-    verify_programdata(
-        programdata,
-        instruction.expected_deployed_slot,
-        &instruction.expected_upgrade_authority,
-    )?;
-    if *campaign.key != instruction.expected_campaign {
-        return Err(GuardError::InvalidCampaign.into());
-    }
-    if *mint.key != instruction.expected_mint {
-        return Err(GuardError::InvalidMint.into());
-    }
-    if *token_program.key != spl_token::id() {
-        return Err(GuardError::InvalidTokenProgram.into());
-    }
-    verify_campaign_invariant(campaign, &instruction)?;
-
-    let claimant_before = parse_token_account(claimant_token, mint.key, claimant.key)?;
-    if instruction.partner_fee_bps > 0 {
-        parse_token_account_mint(partner_token, mint.key)?;
-    }
-
-    let metas = cpi_accounts
-        .iter()
-        .map(|account| {
-            if account.is_writable {
-                AccountMeta::new(*account.key, account.is_signer)
-            } else {
-                AccountMeta::new_readonly(*account.key, account.is_signer)
-            }
-        })
-        .collect();
-    let claim_instruction = Instruction {
-        program_id: *target_program.key,
-        accounts: metas,
-        data: instruction.claim_data,
-    };
-    let mut infos = cpi_accounts.to_vec();
-    infos.push(target_program.clone());
-    invoke(&claim_instruction, &infos)?;
-
-    let claimant_after = parse_token_account(claimant_token, mint.key, claimant.key)?;
-    let claimed = claimant_after
-        .checked_sub(claimant_before)
-        .ok_or(GuardError::ClaimProducedNoTokens)?;
-    if claimed == 0 {
-        return Err(GuardError::ClaimProducedNoTokens.into());
-    }
-
-    let partner_fee = calculate_partner_fee(claimed, instruction.partner_fee_bps)?;
-    if partner_fee > 0 {
-        let decimals = parse_mint_decimals(mint)?;
-        let transfer = spl_token::instruction::transfer_checked(
-            token_program.key,
-            claimant_token.key,
-            mint.key,
-            partner_token.key,
-            claimant.key,
-            &[],
-            partner_fee,
-            decimals,
-        )?;
-        invoke(
-            &transfer,
-            &[
-                claimant_token.clone(),
-                mint.clone(),
-                partner_token.clone(),
-                claimant.clone(),
-                token_program.clone(),
-            ],
-        )?;
-    }
-
-    Ok(())
-}
-
-pub fn decode_instruction(data: &[u8]) -> Result<GuardInstruction, ProgramError> {
+pub fn decode_instruction(data: &[u8]) -> Result<GuardInstruction<'_>, GuardError> {
     if data.len() < HEADER_LEN || data[0] != INSTRUCTION_VERSION {
-        return Err(GuardError::InvalidInstruction.into());
+        return Err(GuardError::InvalidInstruction);
     }
-    let partner_fee_bps = u16::from_le_bytes(data[1..3].try_into().unwrap());
-    let expected_deployed_slot = u64::from_le_bytes(data[3..11].try_into().unwrap());
-    let expected_target_program = read_pubkey(&data[11..43])?;
-    let expected_programdata = read_pubkey(&data[43..75])?;
-    let expected_upgrade_authority = read_pubkey(&data[75..107])?;
-    let expected_campaign = read_pubkey(&data[107..139])?;
-    let expected_mint = read_pubkey(&data[139..171])?;
-    let invariant_offset = u32::from_le_bytes(data[171..175].try_into().unwrap());
-    let invariant_len = u32::from_le_bytes(data[175..179].try_into().unwrap());
+
+    let partner_fee_bps = read_u16(data, 1)?;
+    let expected_deployed_slot = read_u64(data, 3)?;
+    let expected_target_program = read_array(data, 11)?;
+    let expected_programdata = read_array(data, 43)?;
+    let expected_upgrade_authority = read_array(data, 75)?;
+    let expected_campaign = read_array(data, 107)?;
+    let expected_mint = read_array(data, 139)?;
+    let invariant_offset = read_u32(data, 171)?;
+    let invariant_len = read_u32(data, 175)?;
     if invariant_len as usize > MAX_INVARIANT_LEN {
-        return Err(GuardError::InvalidInstruction.into());
+        return Err(GuardError::InvalidInstruction);
     }
-    let expected_invariant_sha256 = data[179..211].try_into().unwrap();
-    let claim_len = u32::from_le_bytes(data[211..215].try_into().unwrap()) as usize;
-    // Four reserved bytes make future compatible flag additions explicit.
+    let expected_invariant_sha256 = read_array(data, 179)?;
+    let claim_len = read_u32(data, 211)? as usize;
     if data[215..219] != [0, 0, 0, 0]
         || claim_len > MAX_CLAIM_DATA_LEN
         || data.len() != HEADER_LEN + claim_len
     {
-        return Err(GuardError::InvalidInstruction.into());
+        return Err(GuardError::InvalidInstruction);
     }
+
     Ok(GuardInstruction {
         partner_fee_bps,
         expected_deployed_slot,
@@ -224,129 +105,127 @@ pub fn decode_instruction(data: &[u8]) -> Result<GuardInstruction, ProgramError>
         invariant_offset,
         invariant_len,
         expected_invariant_sha256,
-        claim_data: data[HEADER_LEN..].to_vec(),
+        claim_data: &data[HEADER_LEN..],
     })
 }
 
-fn verify_program_link(program: &AccountInfo, expected_programdata: &Pubkey) -> ProgramResult {
-    let data = program.try_borrow_data()?;
-    if data.len() < 36 || u32::from_le_bytes(data[0..4].try_into().unwrap()) != 2 {
-        return Err(GuardError::InvalidTargetProgram.into());
+pub fn verify_program_link_data(
+    program_data: &[u8],
+    expected_programdata: &[u8; 32],
+) -> Result<(), GuardError> {
+    if program_data.len() < 36 || read_u32(program_data, 0)? != 2 {
+        return Err(GuardError::InvalidTargetProgram);
     }
-    if read_pubkey(&data[4..36])? != *expected_programdata {
-        return Err(GuardError::InvalidProgramData.into());
+    if read_array(program_data, 4)? != expected_programdata {
+        return Err(GuardError::InvalidProgramData);
     }
     Ok(())
 }
 
-fn verify_programdata(
-    account: &AccountInfo,
+pub fn verify_programdata_data(
+    data: &[u8],
     expected_slot: u64,
-    expected_authority: &Pubkey,
-) -> ProgramResult {
-    let data = account.try_borrow_data()?;
-    if data.len() < 13 || u32::from_le_bytes(data[0..4].try_into().unwrap()) != 3 {
-        return Err(GuardError::InvalidProgramData.into());
+    expected_authority: &[u8; 32],
+) -> Result<(), GuardError> {
+    if data.len() < 13 || read_u32(data, 0)? != 3 {
+        return Err(GuardError::InvalidProgramData);
     }
-    let slot = u64::from_le_bytes(data[4..12].try_into().unwrap());
-    if slot != expected_slot {
-        return Err(GuardError::DeploymentSlotChanged.into());
+    if read_u64(data, 4)? != expected_slot {
+        return Err(GuardError::DeploymentSlotChanged);
     }
     match data[12] {
-        0 if expected_authority == &Pubkey::default() => Ok(()),
-        1 if data.len() >= 45 && read_pubkey(&data[13..45])? == *expected_authority => Ok(()),
-        _ => Err(GuardError::UpgradeAuthorityChanged.into()),
+        0 if expected_authority == &[0; 32] => Ok(()),
+        1 if data.len() >= 45 && read_array(data, 13)? == expected_authority => Ok(()),
+        _ => Err(GuardError::UpgradeAuthorityChanged),
     }
 }
 
-fn verify_campaign_invariant(
-    account: &AccountInfo,
-    instruction: &GuardInstruction,
-) -> ProgramResult {
-    let data = account.try_borrow_data()?;
-    let start = instruction.invariant_offset as usize;
+pub fn verify_campaign_invariant_data(
+    data: &[u8],
+    offset: u32,
+    len: u32,
+    expected_sha256: &[u8; 32],
+) -> Result<(), GuardError> {
+    let start = offset as usize;
     let end = start
-        .checked_add(instruction.invariant_len as usize)
+        .checked_add(len as usize)
         .ok_or(GuardError::InvalidInstruction)?;
-    let slice = data.get(start..end).ok_or(GuardError::InvalidCampaign)?;
-    if hash(slice).to_bytes() != instruction.expected_invariant_sha256 {
-        return Err(GuardError::CampaignInvariantChanged.into());
+    let invariant = data.get(start..end).ok_or(GuardError::InvalidCampaign)?;
+    if solana_sha256_hasher::hash(invariant).as_ref() != expected_sha256 {
+        return Err(GuardError::CampaignInvariantChanged);
     }
     Ok(())
 }
 
-fn parse_token_account(
-    account: &AccountInfo,
-    expected_mint: &Pubkey,
-    expected_owner: &Pubkey,
-) -> Result<u64, ProgramError> {
-    if account.owner != &spl_token::id() {
-        return Err(GuardError::InvalidTokenAccount.into());
-    }
-    let data = account.try_borrow_data()?;
+pub fn parse_token_account_data(
+    data: &[u8],
+    expected_mint: &[u8; 32],
+    expected_owner: &[u8; 32],
+) -> Result<u64, GuardError> {
     if data.len() < 72
-        || read_pubkey(&data[0..32])? != *expected_mint
-        || read_pubkey(&data[32..64])? != *expected_owner
+        || read_array(data, 0)? != expected_mint
+        || read_array(data, 32)? != expected_owner
     {
-        return Err(GuardError::InvalidTokenAccount.into());
+        return Err(GuardError::InvalidTokenAccount);
     }
-    Ok(u64::from_le_bytes(data[64..72].try_into().unwrap()))
+    read_u64(data, 64).map_err(|_| GuardError::InvalidTokenAccount)
 }
 
-fn parse_token_account_mint(account: &AccountInfo, expected_mint: &Pubkey) -> ProgramResult {
-    if account.owner != &spl_token::id() {
-        return Err(GuardError::InvalidTokenAccount.into());
-    }
-    let data = account.try_borrow_data()?;
-    if data.len() < 32 || read_pubkey(&data[0..32])? != *expected_mint {
-        return Err(GuardError::InvalidTokenAccount.into());
+pub fn verify_token_account_mint_data(
+    data: &[u8],
+    expected_mint: &[u8; 32],
+) -> Result<(), GuardError> {
+    if data.len() < 32 || read_array(data, 0)? != expected_mint {
+        return Err(GuardError::InvalidTokenAccount);
     }
     Ok(())
 }
 
-fn parse_mint_decimals(account: &AccountInfo) -> Result<u8, ProgramError> {
-    if account.owner != &spl_token::id() {
-        return Err(GuardError::InvalidMint.into());
-    }
-    let data = account.try_borrow_data()?;
-    data.get(44)
-        .copied()
-        .ok_or_else(|| GuardError::InvalidMint.into())
+pub fn parse_mint_decimals_data(data: &[u8]) -> Result<u8, GuardError> {
+    data.get(44).copied().ok_or(GuardError::InvalidMint)
 }
 
-fn read_pubkey(data: &[u8]) -> Result<Pubkey, ProgramError> {
-    Ok(Pubkey::new_from_array(
-        data.try_into()
-            .map_err(|_| GuardError::InvalidInstruction)?,
-    ))
-}
-
-pub fn calculate_partner_fee(amount: u64, fee_bps: u16) -> Result<u64, ProgramError> {
+pub fn calculate_partner_fee(amount: u64, fee_bps: u16) -> Result<u64, GuardError> {
     if fee_bps > MAX_PARTNER_FEE_BPS {
-        return Err(GuardError::PartnerFeeTooHigh.into());
+        return Err(GuardError::PartnerFeeTooHigh);
     }
     let fee = (amount as u128)
         .checked_mul(fee_bps as u128)
         .ok_or(GuardError::ArithmeticOverflow)?
         / BPS_DENOMINATOR;
-    u64::try_from(fee).map_err(|_| GuardError::ArithmeticOverflow.into())
+    u64::try_from(fee).map_err(|_| GuardError::ArithmeticOverflow)
+}
+
+fn read_array<const N: usize>(data: &[u8], offset: usize) -> Result<&[u8; N], GuardError> {
+    data.get(offset..offset + N)
+        .ok_or(GuardError::InvalidInstruction)?
+        .try_into()
+        .map_err(|_| GuardError::InvalidInstruction)
+}
+
+fn read_u16(data: &[u8], offset: usize) -> Result<u16, GuardError> {
+    Ok(u16::from_le_bytes(*read_array(data, offset)?))
+}
+
+fn read_u32(data: &[u8], offset: usize) -> Result<u32, GuardError> {
+    Ok(u32::from_le_bytes(*read_array(data, offset)?))
+}
+
+fn read_u64(data: &[u8], offset: usize) -> Result<u64, GuardError> {
+    Ok(u64::from_le_bytes(*read_array(data, offset)?))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn assert_guard_error<T: core::fmt::Debug>(result: Result<T, ProgramError>, error: GuardError) {
-        assert_eq!(result.unwrap_err(), ProgramError::Custom(error as u32));
-    }
-
     fn instruction_data(partner_fee_bps: u16, claim: &[u8]) -> Vec<u8> {
         let mut data = Vec::new();
         data.push(INSTRUCTION_VERSION);
         data.extend_from_slice(&partner_fee_bps.to_le_bytes());
         data.extend_from_slice(&123u64.to_le_bytes());
-        for _ in 0..5 {
-            data.extend_from_slice(Pubkey::new_unique().as_ref());
+        for byte in 1..=5 {
+            data.extend_from_slice(&[byte; 32]);
         }
         data.extend_from_slice(&8u32.to_le_bytes());
         data.extend_from_slice(&32u32.to_le_bytes());
@@ -358,14 +237,19 @@ mod tests {
     }
 
     #[test]
-    fn decodes_versioned_instruction_and_claim_payload() {
-        let decoded =
-            decode_instruction(&instruction_data(DEFAULT_PARTNER_FEE_BPS, &[1, 2, 3])).unwrap();
+    fn decodes_versioned_instruction_without_allocating_fields() {
+        let data = instruction_data(DEFAULT_PARTNER_FEE_BPS, &[1, 2, 3]);
+        let decoded = decode_instruction(&data).unwrap();
         assert_eq!(decoded.partner_fee_bps, 10);
         assert_eq!(decoded.expected_deployed_slot, 123);
+        assert_eq!(decoded.expected_target_program, &[1; 32]);
+        assert_eq!(decoded.expected_programdata, &[2; 32]);
+        assert_eq!(decoded.expected_upgrade_authority, &[3; 32]);
+        assert_eq!(decoded.expected_campaign, &[4; 32]);
+        assert_eq!(decoded.expected_mint, &[5; 32]);
         assert_eq!(decoded.invariant_offset, 8);
         assert_eq!(decoded.invariant_len, 32);
-        assert_eq!(decoded.claim_data, vec![1, 2, 3]);
+        assert_eq!(decoded.claim_data, &[1, 2, 3]);
     }
 
     #[test]
@@ -373,192 +257,119 @@ mod tests {
         assert_eq!(PROTOCOL_FEE_BPS, 0);
         assert_eq!(DEFAULT_PARTNER_FEE_BPS, 10);
         assert_eq!(calculate_partner_fee(1_000_000, 10).unwrap(), 1_000);
-        assert!(calculate_partner_fee(1_000_000, 2_501).is_err());
+        assert_eq!(
+            calculate_partner_fee(1_000_000, 2_501),
+            Err(GuardError::PartnerFeeTooHigh)
+        );
     }
 
     #[test]
     fn rejects_malformed_or_oversized_instruction_payloads() {
         let mut reserved = instruction_data(0, &[1, 2, 3]);
         reserved[215] = 1;
-        assert_guard_error(
+        assert_eq!(
             decode_instruction(&reserved),
-            GuardError::InvalidInstruction,
+            Err(GuardError::InvalidInstruction)
         );
 
         let mut wrong_length = instruction_data(0, &[1, 2, 3]);
         wrong_length.pop();
-        assert_guard_error(
+        assert_eq!(
             decode_instruction(&wrong_length),
-            GuardError::InvalidInstruction,
+            Err(GuardError::InvalidInstruction)
         );
 
         let mut oversized_invariant = instruction_data(0, &[]);
         oversized_invariant[175..179]
             .copy_from_slice(&((MAX_INVARIANT_LEN + 1) as u32).to_le_bytes());
-        assert_guard_error(
+        assert_eq!(
             decode_instruction(&oversized_invariant),
-            GuardError::InvalidInstruction,
+            Err(GuardError::InvalidInstruction)
         );
 
         let oversized_claim = vec![0; MAX_CLAIM_DATA_LEN + 1];
-        assert_guard_error(
+        assert_eq!(
             decode_instruction(&instruction_data(0, &oversized_claim)),
-            GuardError::InvalidInstruction,
+            Err(GuardError::InvalidInstruction)
         );
     }
 
     #[test]
-    fn rejects_program_relinked_to_different_programdata() {
-        let program_key = Pubkey::new_unique();
-        let expected_programdata = Pubkey::new_unique();
-        let substituted_programdata = Pubkey::new_unique();
-        let owner = bpf_loader_upgradeable::id();
-        let mut lamports = 0;
-        let mut data = Vec::with_capacity(36);
-        data.extend_from_slice(&2u32.to_le_bytes());
-        data.extend_from_slice(substituted_programdata.as_ref());
-        let program = AccountInfo::new(
-            &program_key,
-            false,
-            false,
-            &mut lamports,
-            &mut data,
-            &owner,
-            true,
-            0,
+    fn validates_program_link_and_programdata_pins() {
+        let expected_programdata = [9; 32];
+        let mut program = vec![0; 36];
+        program[0..4].copy_from_slice(&2u32.to_le_bytes());
+        program[4..36].copy_from_slice(&expected_programdata);
+        verify_program_link_data(&program, &expected_programdata).unwrap();
+        program[4] ^= 1;
+        assert_eq!(
+            verify_program_link_data(&program, &expected_programdata),
+            Err(GuardError::InvalidProgramData)
         );
 
-        assert_guard_error(
-            verify_program_link(&program, &expected_programdata),
-            GuardError::InvalidProgramData,
+        let authority = [8; 32];
+        let mut programdata = vec![0; 45];
+        programdata[0..4].copy_from_slice(&3u32.to_le_bytes());
+        programdata[4..12].copy_from_slice(&123u64.to_le_bytes());
+        programdata[12] = 1;
+        programdata[13..45].copy_from_slice(&authority);
+        verify_programdata_data(&programdata, 123, &authority).unwrap();
+        assert_eq!(
+            verify_programdata_data(&programdata, 124, &authority),
+            Err(GuardError::DeploymentSlotChanged)
+        );
+        assert_eq!(
+            verify_programdata_data(&programdata, 123, &[7; 32]),
+            Err(GuardError::UpgradeAuthorityChanged)
         );
     }
 
     #[test]
-    fn rejects_changed_deployment_slot_or_upgrade_authority() {
-        let key = Pubkey::new_unique();
-        let owner = bpf_loader_upgradeable::id();
-        let authority = Pubkey::new_unique();
-        let substituted_authority = Pubkey::new_unique();
-        let mut lamports = 0;
-        let mut data = Vec::with_capacity(45);
-        data.extend_from_slice(&3u32.to_le_bytes());
-        data.extend_from_slice(&123u64.to_le_bytes());
-        data.push(1);
-        data.extend_from_slice(authority.as_ref());
-        let programdata = AccountInfo::new(
-            &key,
-            false,
-            false,
-            &mut lamports,
-            &mut data,
-            &owner,
-            false,
-            0,
+    fn validates_immutable_programdata_authority() {
+        let mut programdata = vec![0; 13];
+        programdata[0..4].copy_from_slice(&3u32.to_le_bytes());
+        programdata[4..12].copy_from_slice(&123u64.to_le_bytes());
+        verify_programdata_data(&programdata, 123, &[0; 32]).unwrap();
+        assert_eq!(
+            verify_programdata_data(&programdata, 123, &[1; 32]),
+            Err(GuardError::UpgradeAuthorityChanged)
         );
-
-        assert_guard_error(
-            verify_programdata(&programdata, 124, &authority),
-            GuardError::DeploymentSlotChanged,
-        );
-        assert_guard_error(
-            verify_programdata(&programdata, 123, &substituted_authority),
-            GuardError::UpgradeAuthorityChanged,
-        );
-        verify_programdata(&programdata, 123, &authority).unwrap();
     }
 
     #[test]
     fn rejects_campaign_root_mutation_and_out_of_bounds_slice() {
-        let key = Pubkey::new_unique();
-        let owner = Pubkey::new_unique();
-        let mut lamports = 0;
-        let mut campaign_data = vec![0u8; 96];
-        campaign_data[17..49].copy_from_slice(&[7u8; 32]);
-        let campaign = AccountInfo::new(
-            &key,
-            false,
-            false,
-            &mut lamports,
-            &mut campaign_data,
-            &owner,
-            false,
-            0,
+        let mut campaign = vec![0; 96];
+        campaign[17..49].copy_from_slice(&[7; 32]);
+        let expected = solana_sha256_hasher::hash(&[7; 32]).to_bytes();
+        verify_campaign_invariant_data(&campaign, 17, 32, &expected).unwrap();
+        campaign[17] = 8;
+        assert_eq!(
+            verify_campaign_invariant_data(&campaign, 17, 32, &expected),
+            Err(GuardError::CampaignInvariantChanged)
         );
-        let mut instruction = decode_instruction(&instruction_data(0, &[])).unwrap();
-        instruction.invariant_offset = 17;
-        instruction.invariant_len = 32;
-        instruction.expected_invariant_sha256 = hash(&[7u8; 32]).to_bytes();
-        verify_campaign_invariant(&campaign, &instruction).unwrap();
-
-        instruction.expected_invariant_sha256 = hash(&[8u8; 32]).to_bytes();
-        assert_guard_error(
-            verify_campaign_invariant(&campaign, &instruction),
-            GuardError::CampaignInvariantChanged,
-        );
-
-        instruction.invariant_offset = 80;
-        instruction.invariant_len = 32;
-        assert_guard_error(
-            verify_campaign_invariant(&campaign, &instruction),
-            GuardError::InvalidCampaign,
+        assert_eq!(
+            verify_campaign_invariant_data(&campaign, 80, 32, &expected),
+            Err(GuardError::InvalidCampaign)
         );
     }
 
     #[test]
-    fn rejects_token_account_owner_mint_and_authority_substitution() {
-        let key = Pubkey::new_unique();
-        let mint = Pubkey::new_unique();
-        let token_owner = Pubkey::new_unique();
-        let wrong_mint = Pubkey::new_unique();
-        let wrong_owner = Pubkey::new_unique();
-        let spl_owner = spl_token::id();
-        let system_owner = solana_program::system_program::id();
-        let mut data = vec![0u8; 165];
-        data[0..32].copy_from_slice(mint.as_ref());
-        data[32..64].copy_from_slice(token_owner.as_ref());
+    fn rejects_token_mint_and_authority_substitution() {
+        let mint = [3; 32];
+        let owner = [4; 32];
+        let mut data = vec![0; 165];
+        data[0..32].copy_from_slice(&mint);
+        data[32..64].copy_from_slice(&owner);
         data[64..72].copy_from_slice(&42u64.to_le_bytes());
-
-        let mut valid_lamports = 0;
-        let mut valid_data = data.clone();
-        let valid = AccountInfo::new(
-            &key,
-            false,
-            false,
-            &mut valid_lamports,
-            &mut valid_data,
-            &spl_owner,
-            false,
-            0,
+        assert_eq!(parse_token_account_data(&data, &mint, &owner).unwrap(), 42);
+        assert_eq!(
+            parse_token_account_data(&data, &[5; 32], &owner),
+            Err(GuardError::InvalidTokenAccount)
         );
         assert_eq!(
-            parse_token_account(&valid, &mint, &token_owner).unwrap(),
-            42
+            parse_token_account_data(&data, &mint, &[5; 32]),
+            Err(GuardError::InvalidTokenAccount)
         );
-        assert_guard_error(
-            parse_token_account(&valid, &wrong_mint, &token_owner),
-            GuardError::InvalidTokenAccount,
-        );
-        assert_guard_error(
-            parse_token_account(&valid, &mint, &wrong_owner),
-            GuardError::InvalidTokenAccount,
-        );
-
-        let mut foreign_lamports = 0;
-        let mut foreign_data = data;
-        let foreign = AccountInfo::new(
-            &key,
-            false,
-            false,
-            &mut foreign_lamports,
-            &mut foreign_data,
-            &system_owner,
-            false,
-            0,
-        );
-        assert_guard_error(
-            parse_token_account(&foreign, &mint, &token_owner),
-            GuardError::InvalidTokenAccount,
-        );
+        verify_token_account_mint_data(&data, &mint).unwrap();
     }
 }

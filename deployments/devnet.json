@@ -1,19 +1,21 @@
 {
   "cluster": "devnet",
-  "deployedAt": "2026-08-21T03:52:00Z",
+  "deployedAt": "2026-08-25T05:08:29Z",
   "upgradeAuthority": "pXWFWoNBYB7UaGNogUBD8qaaHKpveb8JWUe2CWyrkn8",
   "guard": {
     "programId": "4wfmjp83D4Ui4H5jpCKz2fgf2jLwx6T6fZyFxycnmu4C",
     "programData": "7xjDyDsArSu86opWA7rkp7hV9Yi9MhYxPRM5d9QoBLfX",
-    "slot": 486045528,
-    "artifactSha256": "c4054822d290dc3a98bd418c52e69c451a3b1cea9ce3e611b5a06d350b78dbdf",
-    "deploymentSignature": "3waEiryxNWyNiimr59ttymgRGzPypuzw6hnA4oYcWhTf2xjZDrWyWhVdmRgrkUUJG78GQZzWf85CkqJkqMZjNFrA"
+    "slot": 487667163,
+    "artifactSha256": "bd6fc13470cf3146893e7b1b529e902eb9fd22e88af3e336e8da5275d9a75bbd",
+    "executableSha256": "38a7dcb10d10ac1e0b0dfb1311b7f64603b8b7f2603c6c1b3d874bfcbd21f3d8",
+    "deploymentSignature": "653NW8DxqyqZy6y9bp4iUP2gpH7325Yz5x9648zbgfRjdbm2p3BhsVKgVKUEFDr2yHuVgHdxFwgrHdzJJ8A9Nk2V"
   },
   "mock": {
     "programId": "GravRS8X2K5CpqKjugiZRSjUBv7yE52DM3iErfMEXsJg",
     "programData": "6zae1dMNRyBoFNiTJmyUp2LFKJQYRQ81bsxYAzphcBx6",
     "slot": 486045591,
     "artifactSha256": "ac5262324bcd1e25a2562d5c8bbfa062cee5cfa27fe7af6da695da6566f4dc4f",
+    "executableSha256": "ac5262324bcd1e25a2562d5c8bbfa062cee5cfa27fe7af6da695da6566f4dc4f",
     "deploymentSignature": "3WnGuzJVsp8pPCwdEpW9GaApHud6xp5XiYmh4g6KikiorqbMA4F6E45dT6gmDko4codT41hkxSHFE8dczmKzpG2G"
   }
 }

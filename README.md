@@ -2,6 +2,8 @@
 
 Standalone Solana-first claim wrapper used by Sol-Incinerator's airdrop API. The guard is intentionally fail-closed and does not discover campaigns on chain.
 
+The deployed runtime uses Pinocchio zero-copy account views, a bounded no-allocator CPI path, and direct SPL Token instruction encoding. The v1 wire format and custom error codes remain stable across the SDK-to-Pinocchio implementation change.
+
 Before invoking an allowlisted claim program it verifies:
 
 - exact target program and ProgramData accounts;
@@ -31,6 +33,7 @@ cargo build-sbf --workspace
 ```
 
 The helper deploys by explicit program keypair, prints ProgramData metadata, and refuses any cluster other than devnet.
+Use `./scripts/deploy-devnet.sh guard` when only the guard artifact changed; this leaves the mock distributor's reviewed deployment pins untouched.
 
 The current reviewed devnet addresses, deployment slots, artifact hashes, and transaction signatures are recorded in `deployments/devnet.json`. Any guard or mock upgrade changes its ProgramData slot and must update that manifest before API pins are changed.
 

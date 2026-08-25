@@ -30,6 +30,20 @@ cargo build-sbf --workspace
 ./scripts/deploy-devnet.sh
 ```
 
-The helper deploys by explicit program keypair, prints ProgramData metadata, and refuses any cluster other than devnet. Mainnet deployment is intentionally not part of this proof of concept.
+The helper deploys by explicit program keypair, prints ProgramData metadata, and refuses any cluster other than devnet.
 
 The current reviewed devnet addresses, deployment slots, artifact hashes, and transaction signatures are recorded in `deployments/devnet.json`. Any guard or mock upgrade changes its ProgramData slot and must update that manifest before API pins are changed.
+
+## Mainnet release gate
+
+Mainnet uses a separate, deliberately irreversible path. `scripts/inspect-mainnet.sh` verifies the RPC genesis, reports whether the program ID already exists, prints the artifact hash, and estimates the two rent-exempt accounts without signing or spending anything.
+
+Only deploy an independently reviewed release artifact. `scripts/deploy-mainnet-final.sh` requires all of the following before it can sign:
+
+- `MAINNET_FEE_PAYER_KEYPAIR` points to the explicitly selected funded fee payer;
+- `EXPECTED_AIRDROP_GUARD_SHA256` exactly matches the rebuilt artifact;
+- `CONFIRM_MAINNET_FINAL_DEPLOY` exactly matches the guard program ID;
+- the RPC has the canonical Solana mainnet genesis; and
+- the program ID does not already exist on mainnet.
+
+The mainnet helper passes `--final`, permanently removes the guard upgrade authority, and prints the API pin values. Record the resulting ProgramData address, deployment slot, artifact hash, and deployment signature in `deployments/mainnet.json` before setting `AIRDROP_NATIVE_CLAIMS_ENABLED=true`. The v2 API represents the absent authority as `AIRDROP_GUARD_UPGRADE_AUTHORITY=none` and still fails closed on every other pin mismatch.

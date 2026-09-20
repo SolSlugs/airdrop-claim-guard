@@ -1,5 +1,7 @@
 # Airdrop Claim Guard
 
+SBPFv3 build requirements, runtime checks, and migration evidence: [migration report](docs/sbpfv3-migration.md).
+
 Standalone Solana-first claim wrapper used by Sol-Incinerator's airdrop API. The guard is intentionally fail-closed and does not discover campaigns on chain.
 
 The deployed runtime uses Pinocchio zero-copy account views, a bounded no-allocator CPI path, and direct SPL Token instruction encoding. The compact v2 wire format derives transaction-bound program, ProgramData, campaign, and mint addresses from the signed account list while retaining the deployment-slot, upgrade-authority, campaign-invariant, token-account, and fee checks. This removes 136 redundant instruction bytes without weakening the fail-closed state pins.
@@ -22,8 +24,8 @@ The CPI target and payload are data-driven so reviewed campaign adapters do not 
 ## Build and test
 
 ```bash
-cargo test
-cargo build-sbf --workspace
+cargo test --locked --workspace
+./scripts/build-sbpfv3.sh
 ```
 
 ## Devnet deploy

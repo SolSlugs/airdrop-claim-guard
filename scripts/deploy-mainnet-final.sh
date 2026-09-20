@@ -36,7 +36,7 @@ if [[ -z "${MAINNET_FEE_PAYER_KEYPAIR:-}" || ! -f "$MAINNET_FEE_PAYER_KEYPAIR" ]
 fi
 
 cargo test --workspace
-cargo build-sbf --workspace
+./scripts/build-sbpfv3.sh
 artifact_sha256="$(sha256sum "$guard_so" | cut -d' ' -f1)"
 if [[ "$artifact_sha256" != "$EXPECTED_AIRDROP_GUARD_SHA256" ]]; then
   echo "Refusing deployment: built artifact $artifact_sha256 does not match the reviewed hash" >&2

@@ -1,3 +1,6 @@
 /target
 *.log
 test-ledger/
+
+.venv/
+__pycache__/

@@ -99,6 +99,90 @@ class SbpfV3Tests(unittest.TestCase):
     def test_excess_partner_fee_rejected(self):
         self.claim(bps=2501, error=1)
 
+    def escrow_claim(
+        self,
+        *,
+        bps=0,
+        amount=1000,
+        slot=None,
+        authority=bytes(32),
+        digest=None,
+        escrow_slot=None,
+        escrow_authority=bytes(32),
+        locker_digest=None,
+        escrow_claimant=None,
+        error=None,
+    ):
+        locker = Pubkey.new_unique()
+        escrow = Pubkey.new_unique()
+        escrow_token = Pubkey.new_unique()
+        locker_invariant = b"jupiter-locker-params-v1"
+        self.vm.set_account(locker, Account(10_000_000, bytes(89) + locker_invariant + bytes(16), MOCK))
+        escrow_disc = hashlib.sha256(b"account:Escrow").digest()[:8]
+        escrow_owner = self.claimant.pubkey() if escrow_claimant is None else escrow_claimant
+        escrow_data = (
+            escrow_disc
+            + bytes(locker)
+            + bytes(escrow_owner)
+            + b"\xfe"
+            + bytes(escrow_token)
+            + bytes(57)
+        )
+        self.vm.set_account(escrow, Account(10_000_000, escrow_data, MOCK))
+        escrow_token_data = bytes(self.mint) + bytes(escrow) + struct.pack("<Q", 0) + bytes(36) + b"\x01" + bytes(56)
+        self.vm.set_account(escrow_token, Account(10_000_000, escrow_token_data, TOKEN))
+
+        data = (
+            struct.pack("<BHQ", 3, bps, self.slot if slot is None else slot)
+            + authority
+            + struct.pack("<II", 6, len(self.invariant))
+            + (hashlib.sha256(self.invariant).digest() if digest is None else digest)
+            + struct.pack("<Q", self.slot if escrow_slot is None else escrow_slot)
+            + escrow_authority
+            + struct.pack("<II", 89, len(locker_invariant))
+            + (hashlib.sha256(locker_invariant).digest() if locker_digest is None else locker_digest)
+            + struct.pack("<Q", amount)
+        )
+        ro = lambda key: AccountMeta(key, False, False)
+        rw = lambda key: AccountMeta(key, False, True)
+        signer = AccountMeta(self.claimant.pubkey(), True, True)
+        accounts = [
+            signer, ro(MOCK), ro(self.programdata), ro(self.campaign), ro(self.mint),
+            ro(MOCK), ro(self.programdata), ro(locker), ro(escrow), rw(escrow_token), ro(TOKEN),
+            signer, rw(self.vault), rw(escrow_token), ro(self.mint), ro(self.authority), ro(TOKEN),
+        ]
+        watched = [self.vault, escrow_token, self.campaign]
+        before = [self.vm.get_account(key) for key in watched]
+        ix = Instruction(GUARD, data, accounts)
+        message = Message.new_with_blockhash([ix], self.claimant.pubkey(), self.vm.latest_blockhash())
+        result = self.vm.send_transaction(Transaction([self.claimant], message, self.vm.latest_blockhash()))
+        if error is not None:
+            self.assertIsInstance(result, FailedTransactionMetadata, str(result))
+            self.assertEqual(json.loads(result.err().to_json()), [0, error])
+            self.assertEqual(before, [self.vm.get_account(key) for key in watched], "Rejected escrow claim must roll back")
+        else:
+            self.assertNotIsInstance(result, FailedTransactionMetadata, str(result))
+            balances = [struct.unpack_from("<Q", self.vm.get_account(key).data, 64)[0]
+                        for key in [self.vault, escrow_token]]
+            self.assertEqual(balances, [1000 - amount, amount])
+
+    def test_v3_escrow_claim_succeeds(self):
+        self.escrow_claim()
+
+    def test_v3_escrow_claim_rejects_partner_fee(self):
+        self.escrow_claim(bps=10, error=1)
+
+    def test_v3_escrow_claim_checks_escrow_slot_and_authority_pins(self):
+        self.escrow_claim(escrow_slot=self.slot + 1, error=16)
+        self.escrow_claim(escrow_authority=bytes(Pubkey.new_unique()), error=17)
+
+    def test_v3_escrow_claim_checks_locker_invariant_and_escrow_owner(self):
+        self.escrow_claim(locker_digest=bytes(32), error=19)
+        self.escrow_claim(escrow_claimant=Pubkey.new_unique(), error=20)
+
+    def test_v3_escrow_empty_claim_rolls_back(self):
+        self.escrow_claim(amount=0, error=11)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

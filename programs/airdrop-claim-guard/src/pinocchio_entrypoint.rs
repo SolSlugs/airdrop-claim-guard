@@ -1,8 +1,10 @@
 use {
     crate::{
-        calculate_partner_fee, decode_instruction, parse_mint_decimals_data,
-        parse_token_account_data, verify_campaign_invariant_data, verify_program_link_data,
-        verify_programdata_data, verify_token_account_mint_data, GuardError, FIXED_GUARD_ACCOUNTS,
+        calculate_partner_fee, decode_escrow_instruction, decode_instruction,
+        parse_mint_decimals_data, parse_token_account_data, verify_campaign_invariant_data,
+        verify_governance_escrow_data, verify_program_link_data, verify_programdata_data,
+        verify_token_account_mint_data, GuardError, ESCROW_INSTRUCTION_VERSION,
+        FIXED_ESCROW_GUARD_ACCOUNTS, FIXED_GUARD_ACCOUNTS, INSTRUCTION_VERSION,
         MAX_GUARD_CPI_ACCOUNTS, MAX_PARTNER_FEE_BPS,
     },
     core::{mem::MaybeUninit, ptr::null, slice::from_raw_parts},
@@ -33,6 +35,15 @@ fn process_instruction(
     accounts: &[AccountView],
     data: &[u8],
 ) -> ProgramResult {
+    match data.first().copied() {
+        Some(INSTRUCTION_VERSION) => process_standard_claim(accounts, data),
+        Some(ESCROW_INSTRUCTION_VERSION) => process_escrow_claim(accounts, data),
+        _ => Err(custom(GuardError::InvalidInstruction)),
+    }
+}
+
+#[inline(never)]
+fn process_standard_claim(accounts: &[AccountView], data: &[u8]) -> ProgramResult {
     if accounts.len() < FIXED_GUARD_ACCOUNTS {
         return Err(ProgramError::NotEnoughAccountKeys);
     }
@@ -72,6 +83,9 @@ fn process_instruction(
     )?;
     if token_program.address() != &TOKEN_PROGRAM_ADDRESS {
         return Err(custom(GuardError::InvalidTokenProgram));
+    }
+    if !campaign.owned_by(target_program.address()) {
+        return Err(custom(GuardError::InvalidCampaign));
     }
     verify_campaign_invariant(
         &campaign,
@@ -124,6 +138,118 @@ fn process_instruction(
     Ok(())
 }
 
+#[inline(never)]
+fn process_escrow_claim(accounts: &[AccountView], data: &[u8]) -> ProgramResult {
+    if accounts.len() < FIXED_ESCROW_GUARD_ACCOUNTS {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    }
+    let cpi_accounts = &accounts[FIXED_ESCROW_GUARD_ACCOUNTS..];
+    if cpi_accounts.len() > MAX_GUARD_CPI_ACCOUNTS {
+        return Err(custom(GuardError::InvalidInstruction));
+    }
+
+    let instruction = decode_escrow_instruction(data).map_err(custom)?;
+    if instruction.partner_fee_bps != 0 {
+        return Err(custom(GuardError::PartnerFeeTooHigh));
+    }
+
+    let claimant = unsafe { account_unchecked(accounts, 0) };
+    let target_program = unsafe { account_unchecked(accounts, 1) };
+    let programdata = unsafe { account_unchecked(accounts, 2) };
+    let campaign = unsafe { account_unchecked(accounts, 3) };
+    let mint = unsafe { account_unchecked(accounts, 4) };
+    let escrow_program = unsafe { account_unchecked(accounts, 5) };
+    let escrow_programdata = unsafe { account_unchecked(accounts, 6) };
+    let locker = unsafe { account_unchecked(accounts, 7) };
+    let escrow = unsafe { account_unchecked(accounts, 8) };
+    let escrow_token = unsafe { account_unchecked(accounts, 9) };
+    let token_program = unsafe { account_unchecked(accounts, 10) };
+
+    if !claimant.is_signer() {
+        return Err(ProgramError::MissingRequiredSignature);
+    }
+    if !target_program.executable() || !target_program.owned_by(&BPF_LOADER_UPGRADEABLE_ADDRESS) {
+        return Err(custom(GuardError::InvalidTargetProgram));
+    }
+    if !programdata.owned_by(&BPF_LOADER_UPGRADEABLE_ADDRESS) {
+        return Err(custom(GuardError::InvalidProgramData));
+    }
+    verify_program_link(&target_program, programdata.address().as_array())?;
+    verify_programdata(
+        &programdata,
+        instruction.expected_deployed_slot,
+        instruction.expected_upgrade_authority,
+    )?;
+    if !escrow_program.executable() || !escrow_program.owned_by(&BPF_LOADER_UPGRADEABLE_ADDRESS) {
+        return Err(custom(GuardError::InvalidEscrowProgram));
+    }
+    if !escrow_programdata.owned_by(&BPF_LOADER_UPGRADEABLE_ADDRESS) {
+        return Err(custom(GuardError::InvalidEscrowProgramData));
+    }
+    verify_escrow_program_link(&escrow_program, escrow_programdata.address().as_array())?;
+    verify_escrow_programdata(
+        &escrow_programdata,
+        instruction.expected_escrow_deployed_slot,
+        instruction.expected_escrow_upgrade_authority,
+    )?;
+    if token_program.address() != &TOKEN_PROGRAM_ADDRESS {
+        return Err(custom(GuardError::InvalidTokenProgram));
+    }
+    if !campaign.owned_by(target_program.address()) {
+        return Err(custom(GuardError::InvalidCampaign));
+    }
+    verify_campaign_invariant(
+        &campaign,
+        instruction.invariant_offset,
+        instruction.invariant_len,
+        instruction.expected_invariant_sha256,
+    )?;
+    if !locker.owned_by(escrow_program.address()) {
+        return Err(custom(GuardError::InvalidLocker));
+    }
+    verify_locker_invariant(
+        &locker,
+        instruction.locker_invariant_offset,
+        instruction.locker_invariant_len,
+        instruction.expected_locker_invariant_sha256,
+    )?;
+    if !escrow.owned_by(escrow_program.address()) {
+        return Err(custom(GuardError::InvalidEscrowAccount));
+    }
+    verify_governance_escrow(
+        &escrow,
+        locker.address().as_array(),
+        claimant.address().as_array(),
+        escrow_token.address().as_array(),
+    )?;
+
+    let escrow_before = parse_token_account(
+        &escrow_token,
+        mint.address().as_array(),
+        escrow.address().as_array(),
+    )?;
+
+    invoke_target(
+        target_program.address(),
+        instruction.claim_data,
+        cpi_accounts,
+    )?;
+
+    let escrow_after = parse_token_account(
+        &escrow_token,
+        mint.address().as_array(),
+        escrow.address().as_array(),
+    )?;
+    let claimed = escrow_after
+        .checked_sub(escrow_before)
+        .ok_or_else(|| custom(GuardError::ClaimProducedNoTokens))?;
+    if claimed == 0 {
+        return Err(custom(GuardError::ClaimProducedNoTokens));
+    }
+
+    Ok(())
+}
+
 #[inline(always)]
 fn verify_program_link(program: &AccountView, expected: &[u8; 32]) -> ProgramResult {
     let data = unsafe { program.borrow_unchecked() };
@@ -149,6 +275,56 @@ fn verify_campaign_invariant(
 ) -> ProgramResult {
     let data = unsafe { campaign.borrow_unchecked() };
     verify_campaign_invariant_data(data, offset, len, expected_sha256).map_err(custom)
+}
+
+#[inline(always)]
+fn verify_escrow_program_link(program: &AccountView, expected: &[u8; 32]) -> ProgramResult {
+    let data = unsafe { program.borrow_unchecked() };
+    verify_program_link_data(data, expected).map_err(|err| match err {
+        GuardError::InvalidTargetProgram => custom(GuardError::InvalidEscrowProgram),
+        _ => custom(GuardError::InvalidEscrowProgramData),
+    })
+}
+
+#[inline(always)]
+fn verify_escrow_programdata(
+    programdata: &AccountView,
+    expected_slot: u64,
+    expected_authority: &[u8; 32],
+) -> ProgramResult {
+    let data = unsafe { programdata.borrow_unchecked() };
+    verify_programdata_data(data, expected_slot, expected_authority).map_err(|err| match err {
+        GuardError::DeploymentSlotChanged => custom(GuardError::EscrowDeploymentSlotChanged),
+        GuardError::UpgradeAuthorityChanged => custom(GuardError::EscrowUpgradeAuthorityChanged),
+        _ => custom(GuardError::InvalidEscrowProgramData),
+    })
+}
+
+#[inline(always)]
+fn verify_locker_invariant(
+    locker: &AccountView,
+    offset: u32,
+    len: u32,
+    expected_sha256: &[u8; 32],
+) -> ProgramResult {
+    let data = unsafe { locker.borrow_unchecked() };
+    verify_campaign_invariant_data(data, offset, len, expected_sha256).map_err(|err| match err {
+        GuardError::CampaignInvariantChanged => custom(GuardError::LockerInvariantChanged),
+        GuardError::InvalidCampaign => custom(GuardError::InvalidLocker),
+        other => custom(other),
+    })
+}
+
+#[inline(always)]
+fn verify_governance_escrow(
+    escrow: &AccountView,
+    expected_locker: &[u8; 32],
+    expected_claimant: &[u8; 32],
+    expected_tokens: &[u8; 32],
+) -> ProgramResult {
+    let data = unsafe { escrow.borrow_unchecked() };
+    verify_governance_escrow_data(data, expected_locker, expected_claimant, expected_tokens)
+        .map_err(custom)
 }
 
 #[inline(always)]

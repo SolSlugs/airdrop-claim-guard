@@ -15,7 +15,7 @@ security_txt! {
     policy: "https://sol-incinerator.com/security",
     preferred_languages: "en",
     expiry: "2027-08-20",
-    version: "0.2.0"
+    version: "0.3.0"
 }
 
 pub const ID: pinocchio::Address = pinocchio::Address::new_from_array([
@@ -28,11 +28,17 @@ pub const DEFAULT_PARTNER_FEE_BPS: u16 = 10;
 pub const MAX_PARTNER_FEE_BPS: u16 = 2_500;
 pub const BPS_DENOMINATOR: u128 = 10_000;
 pub const INSTRUCTION_VERSION: u8 = 2;
+pub const ESCROW_INSTRUCTION_VERSION: u8 = 3;
 pub const HEADER_LEN: usize = 83;
+pub const ESCROW_HEADER_LEN: usize = 163;
 pub const MAX_CLAIM_DATA_LEN: usize = 2_048;
 pub const MAX_INVARIANT_LEN: usize = 1_024;
 pub const MAX_GUARD_CPI_ACCOUNTS: usize = 32;
 pub const FIXED_GUARD_ACCOUNTS: usize = 8;
+pub const FIXED_ESCROW_GUARD_ACCOUNTS: usize = 11;
+pub const ESCROW_MIN_DATA_LEN: usize = 162;
+/// Anchor `account:Escrow` discriminator (`sha256("account:Escrow")[0..8]`).
+pub const ESCROW_DISCRIMINATOR: [u8; 8] = [31, 213, 123, 187, 186, 22, 218, 155];
 
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -51,6 +57,13 @@ pub enum GuardError {
     ClaimProducedNoTokens = 11,
     ArithmeticOverflow = 12,
     InvalidTokenProgram = 13,
+    InvalidEscrowProgram = 14,
+    InvalidEscrowProgramData = 15,
+    EscrowDeploymentSlotChanged = 16,
+    EscrowUpgradeAuthorityChanged = 17,
+    InvalidLocker = 18,
+    LockerInvariantChanged = 19,
+    InvalidEscrowAccount = 20,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -61,6 +74,22 @@ pub struct GuardInstruction<'a> {
     pub invariant_offset: u32,
     pub invariant_len: u32,
     pub expected_invariant_sha256: &'a [u8; 32],
+    pub claim_data: &'a [u8],
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EscrowGuardInstruction<'a> {
+    pub partner_fee_bps: u16,
+    pub expected_deployed_slot: u64,
+    pub expected_upgrade_authority: &'a [u8; 32],
+    pub invariant_offset: u32,
+    pub invariant_len: u32,
+    pub expected_invariant_sha256: &'a [u8; 32],
+    pub expected_escrow_deployed_slot: u64,
+    pub expected_escrow_upgrade_authority: &'a [u8; 32],
+    pub locker_invariant_offset: u32,
+    pub locker_invariant_len: u32,
+    pub expected_locker_invariant_sha256: &'a [u8; 32],
     pub claim_data: &'a [u8],
 }
 
@@ -92,6 +121,66 @@ pub fn decode_instruction(data: &[u8]) -> Result<GuardInstruction<'_>, GuardErro
         expected_invariant_sha256,
         claim_data: &data[HEADER_LEN..],
     })
+}
+
+pub fn decode_escrow_instruction(data: &[u8]) -> Result<EscrowGuardInstruction<'_>, GuardError> {
+    if data.len() < ESCROW_HEADER_LEN || data[0] != ESCROW_INSTRUCTION_VERSION {
+        return Err(GuardError::InvalidInstruction);
+    }
+
+    let partner_fee_bps = read_u16(data, 1)?;
+    let expected_deployed_slot = read_u64(data, 3)?;
+    let expected_upgrade_authority = read_array(data, 11)?;
+    let invariant_offset = read_u32(data, 43)?;
+    let invariant_len = read_u32(data, 47)?;
+    if invariant_len as usize > MAX_INVARIANT_LEN {
+        return Err(GuardError::InvalidInstruction);
+    }
+    let expected_invariant_sha256 = read_array(data, 51)?;
+    let expected_escrow_deployed_slot = read_u64(data, 83)?;
+    let expected_escrow_upgrade_authority = read_array(data, 91)?;
+    let locker_invariant_offset = read_u32(data, 123)?;
+    let locker_invariant_len = read_u32(data, 127)?;
+    if locker_invariant_len as usize > MAX_INVARIANT_LEN {
+        return Err(GuardError::InvalidInstruction);
+    }
+    let expected_locker_invariant_sha256 = read_array(data, 131)?;
+    let claim_len = data.len() - ESCROW_HEADER_LEN;
+    if claim_len > MAX_CLAIM_DATA_LEN {
+        return Err(GuardError::InvalidInstruction);
+    }
+
+    Ok(EscrowGuardInstruction {
+        partner_fee_bps,
+        expected_deployed_slot,
+        expected_upgrade_authority,
+        invariant_offset,
+        invariant_len,
+        expected_invariant_sha256,
+        expected_escrow_deployed_slot,
+        expected_escrow_upgrade_authority,
+        locker_invariant_offset,
+        locker_invariant_len,
+        expected_locker_invariant_sha256,
+        claim_data: &data[ESCROW_HEADER_LEN..],
+    })
+}
+
+pub fn verify_governance_escrow_data(
+    data: &[u8],
+    expected_locker: &[u8; 32],
+    expected_claimant: &[u8; 32],
+    expected_tokens: &[u8; 32],
+) -> Result<(), GuardError> {
+    if data.len() < ESCROW_MIN_DATA_LEN
+        || read_array::<8>(data, 0)? != &ESCROW_DISCRIMINATOR
+        || read_array::<32>(data, 8)? != expected_locker
+        || read_array::<32>(data, 40)? != expected_claimant
+        || read_array::<32>(data, 73)? != expected_tokens
+    {
+        return Err(GuardError::InvalidEscrowAccount);
+    }
+    Ok(())
 }
 
 pub fn verify_program_link_data(
@@ -347,5 +436,53 @@ mod tests {
             Err(GuardError::InvalidTokenAccount)
         );
         verify_token_account_mint_data(&data, &mint).unwrap();
+    }
+
+    #[test]
+    fn decodes_v3_escrow_instruction_and_validates_governance_escrow_layout() {
+        let mut data = Vec::new();
+        data.push(ESCROW_INSTRUCTION_VERSION);
+        data.extend_from_slice(&0u16.to_le_bytes());
+        data.extend_from_slice(&315_163_896u64.to_le_bytes());
+        data.extend_from_slice(&[3; 32]);
+        data.extend_from_slice(&8u32.to_le_bytes());
+        data.extend_from_slice(&32u32.to_le_bytes());
+        data.extend_from_slice(&[7; 32]);
+        data.extend_from_slice(&263_565_687u64.to_le_bytes());
+        data.extend_from_slice(&[4; 32]);
+        data.extend_from_slice(&89u32.to_le_bytes());
+        data.extend_from_slice(&57u32.to_le_bytes());
+        data.extend_from_slice(&[9; 32]);
+        data.extend_from_slice(&[1, 2, 3, 4]);
+        let decoded = decode_escrow_instruction(&data).unwrap();
+        assert_eq!(decoded.partner_fee_bps, 0);
+        assert_eq!(decoded.expected_deployed_slot, 315_163_896);
+        assert_eq!(decoded.expected_escrow_deployed_slot, 263_565_687);
+        assert_eq!(decoded.locker_invariant_offset, 89);
+        assert_eq!(decoded.locker_invariant_len, 57);
+        assert_eq!(decoded.claim_data, &[1, 2, 3, 4]);
+
+        let locker = [11; 32];
+        let claimant = [22; 32];
+        let tokens = [33; 32];
+        let mut escrow = vec![0u8; ESCROW_MIN_DATA_LEN];
+        escrow[0..8].copy_from_slice(&ESCROW_DISCRIMINATOR);
+        escrow[8..40].copy_from_slice(&locker);
+        escrow[40..72].copy_from_slice(&claimant);
+        escrow[72] = 254;
+        escrow[73..105].copy_from_slice(&tokens);
+        verify_governance_escrow_data(&escrow, &locker, &claimant, &tokens).unwrap();
+        assert_eq!(
+            verify_governance_escrow_data(&escrow, &[12; 32], &claimant, &tokens),
+            Err(GuardError::InvalidEscrowAccount)
+        );
+        assert_eq!(
+            verify_governance_escrow_data(&escrow, &locker, &[23; 32], &tokens),
+            Err(GuardError::InvalidEscrowAccount)
+        );
+        assert_eq!(
+            verify_governance_escrow_data(&escrow, &locker, &claimant, &[34; 32]),
+            Err(GuardError::InvalidEscrowAccount)
+        );
     }
 }

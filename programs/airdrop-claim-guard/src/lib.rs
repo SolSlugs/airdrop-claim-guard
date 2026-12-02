@@ -15,7 +15,7 @@ security_txt! {
     policy: "https://sol-incinerator.com/security",
     preferred_languages: "en",
     expiry: "2027-08-20",
-    version: "0.3.0"
+    version: "0.4.0"
 }
 
 pub const ID: pinocchio::Address = pinocchio::Address::new_from_array([
@@ -29,16 +29,30 @@ pub const MAX_PARTNER_FEE_BPS: u16 = 2_500;
 pub const BPS_DENOMINATOR: u128 = 10_000;
 pub const INSTRUCTION_VERSION: u8 = 2;
 pub const ESCROW_INSTRUCTION_VERSION: u8 = 3;
+pub const NFT_STREAM_INSTRUCTION_VERSION: u8 = 4;
 pub const HEADER_LEN: usize = 83;
 pub const ESCROW_HEADER_LEN: usize = 163;
+pub const NFT_STREAM_HEADER_LEN: usize = 43;
+pub const NFT_STREAM_POLICY_DOMAIN: &[u8] = b"airdrop-guard-v4";
 pub const MAX_CLAIM_DATA_LEN: usize = 2_048;
 pub const MAX_INVARIANT_LEN: usize = 1_024;
 pub const MAX_GUARD_CPI_ACCOUNTS: usize = 32;
 pub const FIXED_GUARD_ACCOUNTS: usize = 8;
 pub const FIXED_ESCROW_GUARD_ACCOUNTS: usize = 11;
+pub const FIXED_NFT_STREAM_GUARD_ACCOUNTS: usize = 3;
+pub const CLIQUE_NFT_STREAM_CPI_ACCOUNTS: usize = 24;
+pub const CLIQUE_CLAIM_ROOT_MIN_LEN: usize = 72;
 pub const ESCROW_MIN_DATA_LEN: usize = 162;
 /// Anchor `account:Escrow` discriminator (`sha256("account:Escrow")[0..8]`).
 pub const ESCROW_DISCRIMINATOR: [u8; 8] = [31, 213, 123, 187, 186, 22, 218, 155];
+pub const STREAM_MIN_DATA_LEN: usize = 256;
+/// Anchor `account:Stream` discriminator (`sha256("account:Stream")[0..8]`).
+pub const STREAM_DISCRIMINATOR: [u8; 8] = [0xa6, 0xe0, 0x3b, 0x04, 0xca, 0x0a, 0xba, 0x53];
+pub const NFT_BINDING_MIN_DATA_LEN: usize = 41;
+/// Anchor `account:NftBinding` discriminator (`sha256("account:NftBinding")[0..8]`).
+pub const NFT_BINDING_DISCRIMINATOR: [u8; 8] = [0x80, 0x6e, 0x0e, 0x38, 0x15, 0x4d, 0xf9, 0x88];
+pub const STREAM_SEED: &[u8] = b"Stream";
+pub const NFT_BINDING_SEED: &[u8] = b"NftBinding";
 
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -64,6 +78,14 @@ pub enum GuardError {
     InvalidLocker = 18,
     LockerInvariantChanged = 19,
     InvalidEscrowAccount = 20,
+    InvalidStreamProgram = 21,
+    InvalidStreamProgramData = 22,
+    StreamPolicyChanged = 23,
+    InvalidStreamPreset = 24,
+    InvalidStreamAccount = 25,
+    InvalidNftBindingAccount = 26,
+    InvalidNftMint = 27,
+    ClaimProducedNoNft = 28,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -90,6 +112,18 @@ pub struct EscrowGuardInstruction<'a> {
     pub locker_invariant_offset: u32,
     pub locker_invariant_len: u32,
     pub expected_locker_invariant_sha256: &'a [u8; 32],
+    pub claim_data: &'a [u8],
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NftStreamGuardInstruction<'a> {
+    pub invariant_offset: u16,
+    pub invariant_len: u16,
+    pub preset_invariant_offset: u16,
+    pub preset_invariant_len: u16,
+    pub expected_policy_sha256: &'a [u8; 32],
+    pub stream_bump: u8,
+    pub binding_bump: u8,
     pub claim_data: &'a [u8],
 }
 
@@ -164,6 +198,131 @@ pub fn decode_escrow_instruction(data: &[u8]) -> Result<EscrowGuardInstruction<'
         expected_locker_invariant_sha256,
         claim_data: &data[ESCROW_HEADER_LEN..],
     })
+}
+
+pub fn decode_nft_stream_instruction(
+    data: &[u8],
+) -> Result<NftStreamGuardInstruction<'_>, GuardError> {
+    if data.len() < NFT_STREAM_HEADER_LEN || data[0] != NFT_STREAM_INSTRUCTION_VERSION {
+        return Err(GuardError::InvalidInstruction);
+    }
+
+    let invariant_offset = read_u16(data, 1)?;
+    let invariant_len = read_u16(data, 3)?;
+    if invariant_len as usize > MAX_INVARIANT_LEN {
+        return Err(GuardError::InvalidInstruction);
+    }
+    let preset_invariant_offset = read_u16(data, 5)?;
+    let preset_invariant_len = read_u16(data, 7)?;
+    if preset_invariant_len as usize > MAX_INVARIANT_LEN {
+        return Err(GuardError::InvalidInstruction);
+    }
+    let expected_policy_sha256 = read_array(data, 9)?;
+    let stream_bump = data[41];
+    let binding_bump = data[42];
+    let claim_len = data.len() - NFT_STREAM_HEADER_LEN;
+    if claim_len > MAX_CLAIM_DATA_LEN {
+        return Err(GuardError::InvalidInstruction);
+    }
+
+    Ok(NftStreamGuardInstruction {
+        invariant_offset,
+        invariant_len,
+        preset_invariant_offset,
+        preset_invariant_len,
+        expected_policy_sha256,
+        stream_bump,
+        binding_bump,
+        claim_data: &data[NFT_STREAM_HEADER_LEN..],
+    })
+}
+
+pub fn parse_clique_claim_root_merkle_root<'a>(
+    data: &'a [u8],
+    expected_distributor: &[u8; 32],
+) -> Result<&'a [u8; 32], GuardError> {
+    if data.len() < CLIQUE_CLAIM_ROOT_MIN_LEN || read_array::<32>(data, 8)? != expected_distributor
+    {
+        return Err(GuardError::InvalidCampaign);
+    }
+    read_array::<32>(data, 40)
+}
+
+pub fn parse_programdata_pin(data: &[u8]) -> Result<(u64, [u8; 32]), GuardError> {
+    if data.len() < 13 || read_u32(data, 0)? != 3 {
+        return Err(GuardError::InvalidProgramData);
+    }
+    let slot = read_u64(data, 4)?;
+    let authority = match data[12] {
+        0 => [0u8; 32],
+        1 if data.len() >= 45 => *read_array::<32>(data, 13)?,
+        _ => return Err(GuardError::InvalidProgramData),
+    };
+    Ok((slot, authority))
+}
+
+pub fn compute_nft_stream_policy_sha256(
+    target_deployed_slot: u64,
+    target_upgrade_authority: &[u8; 32],
+    campaign_invariant: &[u8],
+    stream_deployed_slot: u64,
+    stream_upgrade_authority: &[u8; 32],
+    preset_invariant: &[u8],
+) -> [u8; 32] {
+    let target_slot_le = target_deployed_slot.to_le_bytes();
+    let campaign_len_le = (campaign_invariant.len() as u16).to_le_bytes();
+    let stream_slot_le = stream_deployed_slot.to_le_bytes();
+    let preset_len_le = (preset_invariant.len() as u16).to_le_bytes();
+    solana_sha256_hasher::hashv(&[
+        NFT_STREAM_POLICY_DOMAIN,
+        &target_slot_le,
+        target_upgrade_authority,
+        &campaign_len_le,
+        campaign_invariant,
+        &stream_slot_le,
+        stream_upgrade_authority,
+        &preset_len_le,
+        preset_invariant,
+    ])
+    .to_bytes()
+}
+
+pub fn verify_nft_stream_data(data: &[u8], expected_mint: &[u8; 32]) -> Result<u64, GuardError> {
+    if data.len() < STREAM_MIN_DATA_LEN
+        || read_array::<8>(data, 0)? != &STREAM_DISCRIMINATOR
+        || read_array::<32>(data, 40)? != expected_mint
+    {
+        return Err(GuardError::InvalidStreamAccount);
+    }
+    let deposited = read_u64(data, 104).map_err(|_| GuardError::InvalidStreamAccount)?;
+    if deposited == 0 {
+        return Err(GuardError::ClaimProducedNoTokens);
+    }
+    Ok(deposited)
+}
+
+pub fn verify_nft_binding_data(
+    data: &[u8],
+    expected_nft_mint: &[u8; 32],
+) -> Result<(), GuardError> {
+    if data.len() < NFT_BINDING_MIN_DATA_LEN
+        || read_array::<8>(data, 0)? != &NFT_BINDING_DISCRIMINATOR
+        || read_array::<32>(data, 8)? != expected_nft_mint
+    {
+        return Err(GuardError::InvalidNftBindingAccount);
+    }
+    Ok(())
+}
+
+pub fn verify_single_nft_mint_data(data: &[u8]) -> Result<(), GuardError> {
+    if data.len() < 82
+        || read_u64(data, 36).map_err(|_| GuardError::InvalidNftMint)? != 1
+        || data[44] != 0
+        || data[45] != 1
+    {
+        return Err(GuardError::InvalidNftMint);
+    }
+    Ok(())
 }
 
 pub fn verify_governance_escrow_data(
@@ -483,6 +642,99 @@ mod tests {
         assert_eq!(
             verify_governance_escrow_data(&escrow, &locker, &claimant, &[34; 32]),
             Err(GuardError::InvalidEscrowAccount)
+        );
+    }
+
+    #[test]
+    fn decodes_v4_nft_stream_instruction_and_validates_stream_binding_and_mint() {
+        let policy = compute_nft_stream_policy_sha256(
+            445_660_690,
+            &[3; 32],
+            &[7; 94],
+            396_659_122,
+            &[4; 32],
+            &[9; 166],
+        );
+        let mut data = Vec::new();
+        data.push(NFT_STREAM_INSTRUCTION_VERSION);
+        data.extend_from_slice(&0u16.to_le_bytes());
+        data.extend_from_slice(&94u16.to_le_bytes());
+        data.extend_from_slice(&0u16.to_le_bytes());
+        data.extend_from_slice(&166u16.to_le_bytes());
+        data.extend_from_slice(&policy);
+        data.push(254);
+        data.push(252);
+        data.extend_from_slice(&[1, 2, 3, 4]);
+        assert_eq!(data.len(), NFT_STREAM_HEADER_LEN + 4);
+        let decoded = decode_nft_stream_instruction(&data).unwrap();
+        assert_eq!(decoded.invariant_len, 94);
+        assert_eq!(decoded.preset_invariant_len, 166);
+        assert_eq!(decoded.expected_policy_sha256, &policy);
+        assert_eq!(decoded.stream_bump, 254);
+        assert_eq!(decoded.binding_bump, 252);
+        assert_eq!(decoded.claim_data, &[1, 2, 3, 4]);
+
+        let dist = [5u8; 32];
+        let root = [6u8; 32];
+        let mut claim_root = vec![0u8; CLIQUE_CLAIM_ROOT_MIN_LEN];
+        claim_root[8..40].copy_from_slice(&dist);
+        claim_root[40..72].copy_from_slice(&root);
+        assert_eq!(
+            parse_clique_claim_root_merkle_root(&claim_root, &dist).unwrap(),
+            &root
+        );
+        assert_eq!(
+            parse_clique_claim_root_merkle_root(&claim_root, &[9u8; 32]),
+            Err(GuardError::InvalidCampaign)
+        );
+        assert_ne!(
+            policy,
+            compute_nft_stream_policy_sha256(
+                445_660_691,
+                &[3; 32],
+                &[7; 94],
+                396_659_122,
+                &[4; 32],
+                &[9; 166],
+            )
+        );
+
+        let mint = [11u8; 32];
+        let nft_mint = [22u8; 32];
+        let mut stream = vec![0u8; STREAM_MIN_DATA_LEN];
+        stream[0..8].copy_from_slice(&STREAM_DISCRIMINATOR);
+        stream[40..72].copy_from_slice(&mint);
+        stream[104..112].copy_from_slice(&484_818_000u64.to_le_bytes());
+        assert_eq!(verify_nft_stream_data(&stream, &mint).unwrap(), 484_818_000);
+        assert_eq!(
+            verify_nft_stream_data(&stream, &[12u8; 32]),
+            Err(GuardError::InvalidStreamAccount)
+        );
+        stream[104..112].copy_from_slice(&0u64.to_le_bytes());
+        assert_eq!(
+            verify_nft_stream_data(&stream, &mint),
+            Err(GuardError::ClaimProducedNoTokens)
+        );
+
+        let mut binding = vec![0u8; NFT_BINDING_MIN_DATA_LEN];
+        binding[0..8].copy_from_slice(&NFT_BINDING_DISCRIMINATOR);
+        binding[8..40].copy_from_slice(&nft_mint);
+        binding[40] = 252;
+        verify_nft_binding_data(&binding, &nft_mint).unwrap();
+        assert_eq!(
+            verify_nft_binding_data(&binding, &[23u8; 32]),
+            Err(GuardError::InvalidNftBindingAccount)
+        );
+
+        let mut nft_mint_data = vec![0u8; 202];
+        nft_mint_data[36..44].copy_from_slice(&1u64.to_le_bytes());
+        nft_mint_data[44] = 0;
+        nft_mint_data[45] = 1;
+        verify_single_nft_mint_data(&nft_mint_data).unwrap();
+        nft_mint_data[36..44].copy_from_slice(&2u64.to_le_bytes());
+        assert_eq!(
+            verify_single_nft_mint_data(&nft_mint_data),
+            Err(GuardError::InvalidNftMint)
         );
     }
 }

@@ -1,11 +1,15 @@
 use {
     crate::{
-        calculate_partner_fee, decode_escrow_instruction, decode_instruction,
-        parse_mint_decimals_data, parse_token_account_data, verify_campaign_invariant_data,
-        verify_governance_escrow_data, verify_program_link_data, verify_programdata_data,
-        verify_token_account_mint_data, GuardError, ESCROW_INSTRUCTION_VERSION,
-        FIXED_ESCROW_GUARD_ACCOUNTS, FIXED_GUARD_ACCOUNTS, INSTRUCTION_VERSION,
-        MAX_GUARD_CPI_ACCOUNTS, MAX_PARTNER_FEE_BPS,
+        calculate_partner_fee, compute_nft_stream_policy_sha256, decode_escrow_instruction,
+        decode_instruction, decode_nft_stream_instruction, parse_clique_claim_root_merkle_root,
+        parse_mint_decimals_data, parse_programdata_pin, parse_token_account_data,
+        verify_campaign_invariant_data, verify_governance_escrow_data, verify_nft_binding_data,
+        verify_nft_stream_data, verify_program_link_data, verify_programdata_data,
+        verify_single_nft_mint_data, verify_token_account_mint_data, GuardError,
+        CLIQUE_NFT_STREAM_CPI_ACCOUNTS, ESCROW_INSTRUCTION_VERSION, FIXED_ESCROW_GUARD_ACCOUNTS,
+        FIXED_GUARD_ACCOUNTS, FIXED_NFT_STREAM_GUARD_ACCOUNTS, INSTRUCTION_VERSION,
+        MAX_GUARD_CPI_ACCOUNTS, MAX_PARTNER_FEE_BPS, NFT_BINDING_SEED,
+        NFT_STREAM_INSTRUCTION_VERSION, STREAM_SEED,
     },
     core::{mem::MaybeUninit, ptr::null, slice::from_raw_parts},
     pinocchio::{
@@ -20,6 +24,7 @@ pinocchio::program_entrypoint!(process_instruction, 40);
 pinocchio::default_panic_handler!();
 pinocchio::no_allocator!();
 
+const SYSTEM_PROGRAM_ADDRESS: Address = Address::new_from_array([0u8; 32]);
 const BPF_LOADER_UPGRADEABLE_ADDRESS: Address = Address::new_from_array([
     2, 168, 246, 145, 78, 136, 161, 176, 226, 16, 21, 62, 247, 99, 174, 43, 0, 194, 185, 61, 22,
     193, 36, 210, 192, 83, 122, 16, 4, 128, 0, 0,
@@ -27,6 +32,10 @@ const BPF_LOADER_UPGRADEABLE_ADDRESS: Address = Address::new_from_array([
 const TOKEN_PROGRAM_ADDRESS: Address = Address::new_from_array([
     6, 221, 246, 225, 215, 101, 161, 147, 217, 203, 225, 70, 206, 235, 121, 172, 28, 180, 133, 237,
     95, 91, 55, 145, 58, 140, 245, 133, 126, 255, 0, 169,
+]);
+const TOKEN_2022_PROGRAM_ADDRESS: Address = Address::new_from_array([
+    6, 221, 246, 225, 238, 117, 143, 222, 24, 66, 93, 188, 228, 108, 205, 218, 182, 26, 252, 77,
+    131, 185, 13, 39, 254, 189, 249, 40, 216, 161, 139, 252,
 ]);
 
 #[inline(never)]
@@ -38,6 +47,7 @@ fn process_instruction(
     match data.first().copied() {
         Some(INSTRUCTION_VERSION) => process_standard_claim(accounts, data),
         Some(ESCROW_INSTRUCTION_VERSION) => process_escrow_claim(accounts, data),
+        Some(NFT_STREAM_INSTRUCTION_VERSION) => process_nft_stream_claim(accounts, data),
         _ => Err(custom(GuardError::InvalidInstruction)),
     }
 }
@@ -250,6 +260,174 @@ fn process_escrow_claim(accounts: &[AccountView], data: &[u8]) -> ProgramResult 
     Ok(())
 }
 
+#[inline(never)]
+fn process_nft_stream_claim(accounts: &[AccountView], data: &[u8]) -> ProgramResult {
+    if accounts.len() != FIXED_NFT_STREAM_GUARD_ACCOUNTS + CLIQUE_NFT_STREAM_CPI_ACCOUNTS {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    }
+    let cpi_accounts = &accounts[FIXED_NFT_STREAM_GUARD_ACCOUNTS..];
+
+    let instruction = decode_nft_stream_instruction(data).map_err(custom)?;
+
+    let target_program = unsafe { account_unchecked(accounts, 0) };
+    let programdata = unsafe { account_unchecked(accounts, 1) };
+    let stream_programdata = unsafe { account_unchecked(accounts, 2) };
+
+    // Account positions inside Clique's 24-account nft_bound_stream Claim CPI:
+    // [0] distributor, [1] claimant, [6] claim_root, [8] batch_config (campaign),
+    // [11] token_program, [12] stream_preset, [13] stream_program, [14] stream,
+    // [15] nft_binding, [16] nft_mint, [17] nft_token, [18] mint, [19] stream_token,
+    // [20] token_2022_program.
+    let distributor = unsafe { account_unchecked(cpi_accounts, 0) };
+    let claimant = unsafe { account_unchecked(cpi_accounts, 1) };
+    let claim_root = unsafe { account_unchecked(cpi_accounts, 6) };
+    let campaign = unsafe { account_unchecked(cpi_accounts, 8) };
+    let token_program = unsafe { account_unchecked(cpi_accounts, 11) };
+    let stream_preset = unsafe { account_unchecked(cpi_accounts, 12) };
+    let stream_program = unsafe { account_unchecked(cpi_accounts, 13) };
+    let stream = unsafe { account_unchecked(cpi_accounts, 14) };
+    let nft_binding = unsafe { account_unchecked(cpi_accounts, 15) };
+    let nft_mint = unsafe { account_unchecked(cpi_accounts, 16) };
+    let nft_token = unsafe { account_unchecked(cpi_accounts, 17) };
+    let mint = unsafe { account_unchecked(cpi_accounts, 18) };
+    let stream_token = unsafe { account_unchecked(cpi_accounts, 19) };
+    let token_2022_program = unsafe { account_unchecked(cpi_accounts, 20) };
+
+    if !claimant.is_signer() {
+        return Err(ProgramError::MissingRequiredSignature);
+    }
+    if !target_program.executable() || !target_program.owned_by(&BPF_LOADER_UPGRADEABLE_ADDRESS) {
+        return Err(custom(GuardError::InvalidTargetProgram));
+    }
+    if !programdata.owned_by(&BPF_LOADER_UPGRADEABLE_ADDRESS) {
+        return Err(custom(GuardError::InvalidProgramData));
+    }
+    verify_program_link(&target_program, programdata.address().as_array())?;
+    let (target_slot, target_authority) =
+        parse_programdata_pin(unsafe { programdata.borrow_unchecked() }).map_err(custom)?;
+
+    if !stream_program.executable() || !stream_program.owned_by(&BPF_LOADER_UPGRADEABLE_ADDRESS) {
+        return Err(custom(GuardError::InvalidStreamProgram));
+    }
+    if !stream_programdata.owned_by(&BPF_LOADER_UPGRADEABLE_ADDRESS) {
+        return Err(custom(GuardError::InvalidStreamProgramData));
+    }
+    verify_stream_program_link(&stream_program, stream_programdata.address().as_array())?;
+    let (stream_slot, stream_authority) =
+        parse_programdata_pin(unsafe { stream_programdata.borrow_unchecked() })
+            .map_err(|_| custom(GuardError::InvalidStreamProgramData))?;
+
+    if token_program.address() != &TOKEN_PROGRAM_ADDRESS
+        || token_2022_program.address() != &TOKEN_2022_PROGRAM_ADDRESS
+    {
+        return Err(custom(GuardError::InvalidTokenProgram));
+    }
+    if !distributor.owned_by(target_program.address())
+        || !claim_root.owned_by(target_program.address())
+        || !campaign.owned_by(target_program.address())
+    {
+        return Err(custom(GuardError::InvalidCampaign));
+    }
+    if !stream_preset.owned_by(target_program.address()) {
+        return Err(custom(GuardError::InvalidStreamPreset));
+    }
+    verify_nft_stream_policy(
+        &campaign,
+        instruction.invariant_offset,
+        instruction.invariant_len,
+        &stream_preset,
+        instruction.preset_invariant_offset,
+        instruction.preset_invariant_len,
+        target_slot,
+        &target_authority,
+        stream_slot,
+        &stream_authority,
+        instruction.expected_policy_sha256,
+    )?;
+
+    let claim_root_data = unsafe { claim_root.borrow_unchecked() };
+    let merkle_root =
+        parse_clique_claim_root_merkle_root(claim_root_data, distributor.address().as_array())
+            .map_err(custom)?;
+    let stream_id = keccak256_3(
+        distributor.address().as_array(),
+        merkle_root,
+        claimant.address().as_array(),
+    );
+
+    let stream_bump = [instruction.stream_bump];
+    let expected_stream = Address::create_program_address(
+        &[STREAM_SEED, &stream_id, &stream_bump],
+        stream_program.address(),
+    )
+    .map_err(|_| custom(GuardError::InvalidStreamAccount))?;
+    if stream.address() != &expected_stream {
+        return Err(custom(GuardError::InvalidStreamAccount));
+    }
+    let binding_bump = [instruction.binding_bump];
+    let expected_binding = Address::create_program_address(
+        &[NFT_BINDING_SEED, &stream_id, &binding_bump],
+        stream_program.address(),
+    )
+    .map_err(|_| custom(GuardError::InvalidNftBindingAccount))?;
+    if nft_binding.address() != &expected_binding {
+        return Err(custom(GuardError::InvalidNftBindingAccount));
+    }
+
+    let stream_before = parse_optional_token_account(
+        &stream_token,
+        &TOKEN_PROGRAM_ADDRESS,
+        mint.address().as_array(),
+        stream.address().as_array(),
+    )?;
+    let nft_before = parse_optional_token_account(
+        &nft_token,
+        &TOKEN_2022_PROGRAM_ADDRESS,
+        nft_mint.address().as_array(),
+        claimant.address().as_array(),
+    )?;
+
+    invoke_target(
+        target_program.address(),
+        instruction.claim_data,
+        cpi_accounts,
+    )?;
+
+    if !stream.owned_by(stream_program.address()) {
+        return Err(custom(GuardError::InvalidStreamAccount));
+    }
+    let deposited = verify_nft_stream(&stream, mint.address().as_array())?;
+    if !nft_binding.owned_by(stream_program.address()) {
+        return Err(custom(GuardError::InvalidNftBindingAccount));
+    }
+    verify_nft_binding(&nft_binding, nft_mint.address().as_array())?;
+    verify_single_nft_mint(&nft_mint)?;
+
+    let nft_after = parse_token_account_for_program(
+        &nft_token,
+        &TOKEN_2022_PROGRAM_ADDRESS,
+        nft_mint.address().as_array(),
+        claimant.address().as_array(),
+    )?;
+    if nft_after.checked_sub(nft_before) != Some(1) {
+        return Err(custom(GuardError::ClaimProducedNoNft));
+    }
+
+    let stream_after = parse_token_account(
+        &stream_token,
+        mint.address().as_array(),
+        stream.address().as_array(),
+    )?;
+    let claimed = stream_after
+        .checked_sub(stream_before)
+        .ok_or_else(|| custom(GuardError::ClaimProducedNoTokens))?;
+    if claimed == 0 || claimed < deposited {
+        return Err(custom(GuardError::ClaimProducedNoTokens));
+    }
+
+    Ok(())
+}
+
 #[inline(always)]
 fn verify_program_link(program: &AccountView, expected: &[u8; 32]) -> ProgramResult {
     let data = unsafe { program.borrow_unchecked() };
@@ -328,16 +506,116 @@ fn verify_governance_escrow(
 }
 
 #[inline(always)]
+fn verify_stream_program_link(program: &AccountView, expected: &[u8; 32]) -> ProgramResult {
+    let data = unsafe { program.borrow_unchecked() };
+    verify_program_link_data(data, expected).map_err(|err| match err {
+        GuardError::InvalidTargetProgram => custom(GuardError::InvalidStreamProgram),
+        _ => custom(GuardError::InvalidStreamProgramData),
+    })
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn verify_nft_stream_policy(
+    campaign: &AccountView,
+    invariant_offset: u16,
+    invariant_len: u16,
+    stream_preset: &AccountView,
+    preset_offset: u16,
+    preset_len: u16,
+    target_slot: u64,
+    target_authority: &[u8; 32],
+    stream_slot: u64,
+    stream_authority: &[u8; 32],
+    expected_policy_sha256: &[u8; 32],
+) -> ProgramResult {
+    let campaign_data = unsafe { campaign.borrow_unchecked() };
+    let c_start = invariant_offset as usize;
+    let c_end = c_start
+        .checked_add(invariant_len as usize)
+        .ok_or_else(|| custom(GuardError::InvalidInstruction))?;
+    let campaign_inv = campaign_data
+        .get(c_start..c_end)
+        .ok_or_else(|| custom(GuardError::InvalidCampaign))?;
+
+    let preset_data = unsafe { stream_preset.borrow_unchecked() };
+    let p_start = preset_offset as usize;
+    let p_end = p_start
+        .checked_add(preset_len as usize)
+        .ok_or_else(|| custom(GuardError::InvalidInstruction))?;
+    let preset_inv = preset_data
+        .get(p_start..p_end)
+        .ok_or_else(|| custom(GuardError::InvalidStreamPreset))?;
+
+    let computed = compute_nft_stream_policy_sha256(
+        target_slot,
+        target_authority,
+        campaign_inv,
+        stream_slot,
+        stream_authority,
+        preset_inv,
+    );
+    if &computed != expected_policy_sha256 {
+        return Err(custom(GuardError::StreamPolicyChanged));
+    }
+    Ok(())
+}
+
+#[inline(always)]
+fn verify_nft_stream(stream: &AccountView, expected_mint: &[u8; 32]) -> Result<u64, ProgramError> {
+    let data = unsafe { stream.borrow_unchecked() };
+    verify_nft_stream_data(data, expected_mint).map_err(custom)
+}
+
+#[inline(always)]
+fn verify_nft_binding(binding: &AccountView, expected_nft_mint: &[u8; 32]) -> ProgramResult {
+    let data = unsafe { binding.borrow_unchecked() };
+    verify_nft_binding_data(data, expected_nft_mint).map_err(custom)
+}
+
+#[inline(always)]
+fn verify_single_nft_mint(nft_mint: &AccountView) -> ProgramResult {
+    if !nft_mint.owned_by(&TOKEN_2022_PROGRAM_ADDRESS) {
+        return Err(custom(GuardError::InvalidNftMint));
+    }
+    let data = unsafe { nft_mint.borrow_unchecked() };
+    verify_single_nft_mint_data(data).map_err(custom)
+}
+
+#[inline(always)]
+fn parse_optional_token_account(
+    account: &AccountView,
+    expected_program: &Address,
+    expected_mint: &[u8; 32],
+    expected_owner: &[u8; 32],
+) -> Result<u64, ProgramError> {
+    if account.data_len() == 0 && account.owned_by(&SYSTEM_PROGRAM_ADDRESS) {
+        return Ok(0);
+    }
+    parse_token_account_for_program(account, expected_program, expected_mint, expected_owner)
+}
+
+#[inline(always)]
+fn parse_token_account_for_program(
+    account: &AccountView,
+    expected_program: &Address,
+    expected_mint: &[u8; 32],
+    expected_owner: &[u8; 32],
+) -> Result<u64, ProgramError> {
+    if !account.owned_by(expected_program) {
+        return Err(custom(GuardError::InvalidTokenAccount));
+    }
+    let data = unsafe { account.borrow_unchecked() };
+    parse_token_account_data(data, expected_mint, expected_owner).map_err(custom)
+}
+
+#[inline(always)]
 fn parse_token_account(
     account: &AccountView,
     expected_mint: &[u8; 32],
     expected_owner: &[u8; 32],
 ) -> Result<u64, ProgramError> {
-    if !account.owned_by(&TOKEN_PROGRAM_ADDRESS) {
-        return Err(custom(GuardError::InvalidTokenAccount));
-    }
-    let data = unsafe { account.borrow_unchecked() };
-    parse_token_account_data(data, expected_mint, expected_owner).map_err(custom)
+    parse_token_account_for_program(account, &TOKEN_PROGRAM_ADDRESS, expected_mint, expected_owner)
 }
 
 #[inline(always)]
@@ -461,6 +739,34 @@ fn invoke_cpi_slices(
 #[inline(always)]
 unsafe fn account_unchecked(accounts: &[AccountView], index: usize) -> AccountView {
     accounts.get_unchecked(index).clone()
+}
+
+#[inline(always)]
+fn keccak256_3(a: &[u8; 32], b: &[u8; 32], c: &[u8; 32]) -> [u8; 32] {
+    #[repr(C)]
+    struct SolBytes {
+        ptr: *const u8,
+        len: u64,
+    }
+    let slices = [
+        SolBytes {
+            ptr: a.as_ptr(),
+            len: 32,
+        },
+        SolBytes {
+            ptr: b.as_ptr(),
+            len: 32,
+        },
+        SolBytes {
+            ptr: c.as_ptr(),
+            len: 32,
+        },
+    ];
+    let mut out = [0u8; 32];
+    unsafe {
+        pinocchio::syscalls::sol_keccak256(slices.as_ptr() as *const u8, 3, out.as_mut_ptr());
+    }
+    out
 }
 
 #[inline(always)]

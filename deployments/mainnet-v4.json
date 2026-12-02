@@ -1,0 +1,23 @@
+{
+  "cluster": "mainnet-beta",
+  "deployedAt": "2026-12-02T21:53:09Z",
+  "feePayer": "BnZNCQz3Zqb1o4nrjW3zNGbWdKubSTw7mAU5NGYouJMF",
+  "guard": {
+    "version": 4,
+    "programId": "FNc7DFtbbNFwEHaEyK3fAeLL1bVbigyDodSYkZTrDwaK",
+    "programData": "GbLwZefVfMsXkn7gG5kEriehth6ACzgAtgTqv81im8Kk",
+    "slot": 476726418,
+    "artifactSha256": "82feaf6c0387fa168e9b9623daf4a03b7ce5df72ac6735cdce243b6434a39cff",
+    "executableSha256": "82feaf6c0387fa168e9b9623daf4a03b7ce5df72ac6735cdce243b6434a39cff",
+    "deploymentSignature": "5ANSPXCy8i82cGbegNRoyiqcv6DMFbhAJAWbmPgTkrZRdaFpdh54faSchkiWz9dDXmy4S6AEZuU1TBe3njScUUFC",
+    "upgradeAuthority": null,
+    "immutable": true
+  },
+  "expense": {
+    "startingBalanceLamports": 642074432,
+    "endingBalanceLamports": 490632272,
+    "netCostLamports": 151442160,
+    "rentLamports": 150434040,
+    "transactionFeesLamports": 1008120
+  }
+}

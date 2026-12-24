@@ -1,0 +1,36 @@
+Airdrop Claim Guard Source-Available License
+Copyright (c) 2026 SolSlugs. All rights reserved.
+
+This source code is published so that anyone can read it and confirm that it
+matches the programs deployed on Solana. It is not open source software.
+
+1. Permitted use. You may:
+   a. view and read the source code;
+   b. download it, build it unmodified and run its tests, only to check that the
+      result matches a deployed program or to look for security problems;
+   c. quote short excerpts in security reports, research or commentary; and
+   d. operate an automated service that does (a) and (b) and publishes the result.
+
+2. Everything else needs prior written permission from the copyright holder. In
+   particular, you may not deploy this software or a derivative of it, use it in
+   another product or service, modify it other than for testing under 1(b),
+   distribute it, sublicense it or sell it.
+
+3. Deployed programs. This license covers the source code. It does not restrict
+   sending transactions to the programs that are already deployed on Solana.
+
+4. GitHub. Nothing here limits the rights that GitHub's Terms of Service give to
+   other GitHub users for content in public repositories.
+
+5. Third-party code. Dependencies are covered by their own licenses.
+
+6. Scope. This license applies to every version of the source code in this
+   repository, including commits made before this file was added.
+
+7. No warranty. The software is provided "as is", without warranty of any kind,
+   express or implied. To the extent the law allows, the copyright holder is not
+   liable for any claim, damages or other liability arising from the software.
+
+8. Termination. These permissions end automatically if you break these terms.
+
+Security contact: security@sol-incinerator.com
